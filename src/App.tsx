@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
+import { getVersion } from "@tauri-apps/api/app";
 import {
   ArrowLeftRight,
   Cable,
@@ -21,6 +22,8 @@ import {
   X,
 } from "lucide-react";
 import { api } from "./api";
+import { loadAccent, loadTheme, saveAndApply } from "./theme";
+import type { AccentChoice, ThemeChoice } from "./theme";
 import type {
   AppConfig,
   CableKind,
@@ -32,6 +35,7 @@ import type {
   PeerInfo,
   ReceivedText,
   RemoteEntry,
+  UpdateInfo,
   TransferJob,
 } from "./types";
 
@@ -137,6 +141,11 @@ export default function App() {
   const [statusMessage, setStatusMessage] = useState<string>("");
   const [pairingPrompt, setPairingPrompt] = useState<PairingPrompt | null>(null);
   const [dragging, setDragging] = useState(false);
+  const [theme, setTheme] = useState<ThemeChoice>(loadTheme());
+  const [accent, setAccent] = useState<AccentChoice>(loadAccent());
+  const [update, setUpdate] = useState<UpdateInfo | null>(null);
+  const [version, setVersion] = useState("");
+  const [updateBusy, setUpdateBusy] = useState(false);
   const [draft, setDraft] = useState("");
   const [texts, setTexts] = useState<ReceivedText[]>([]);
   const [incoming, setIncoming] = useState<IncomingRequest[]>([]);
@@ -212,6 +221,43 @@ export default function App() {
       });
     return () => off?.();
   }, []);
+
+  // Look for a new version shortly after start and then every 6 hours. Failures stay quiet here;
+  // the Settings button reports them.
+  useEffect(() => {
+    void getVersion().then(setVersion).catch(() => undefined);
+    const check = () => void api.checkForUpdate().then(setUpdate).catch(() => undefined);
+    const first = window.setTimeout(check, 15_000);
+    const every = window.setInterval(check, 6 * 60 * 60 * 1000);
+    return () => {
+      window.clearTimeout(first);
+      window.clearInterval(every);
+    };
+  }, []);
+
+  async function handleCheckUpdate() {
+    setUpdateBusy(true);
+    try {
+      const found = await api.checkForUpdate();
+      setUpdate(found);
+      setStatusMessage(found ? `Version ${found.version} is available.` : "WireLink is up to date.");
+    } catch (e) {
+      setStatusMessage(String(e));
+    } finally {
+      setUpdateBusy(false);
+    }
+  }
+
+  async function handleInstallUpdate() {
+    setUpdateBusy(true);
+    setStatusMessage("Downloading the update. WireLink will restart when it is installed.");
+    try {
+      await api.installUpdate();
+    } catch (e) {
+      setStatusMessage(String(e));
+      setUpdateBusy(false);
+    }
+  }
 
   async function pasteIntoDraft() {
     try {
@@ -529,6 +575,24 @@ export default function App() {
         </aside>
 
         <main className="main-panel">
+          {update && (
+            <div className="card" style={{ padding: "10px 14px", borderColor: "var(--green)" }}>
+              <div className="row-between">
+                <span>
+                  <strong>WireLink {update.version}</strong> is available (you have {update.current}).
+                </span>
+                <div className="row">
+                  <button className="btn primary" disabled={updateBusy} onClick={() => void handleInstallUpdate()}>
+                    Install and restart
+                  </button>
+                  <button className="btn" onClick={() => setUpdate(null)}>
+                    Later
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
           {statusMessage && (
             <div className="card" style={{ padding: "10px 14px", borderColor: "var(--accent)" }}>
               <div className="row-between">
@@ -953,6 +1017,39 @@ export default function App() {
                 <div className="card-title">WireLink Settings & Privilege Mode</div>
               </div>
               <div className="field">
+                <label>Appearance</label>
+                <div className="row">
+                  <select
+                    className="input"
+                    value={theme}
+                    onChange={(e) => {
+                      const t = e.target.value as ThemeChoice;
+                      setTheme(t);
+                      saveAndApply(t, accent);
+                    }}
+                  >
+                    <option value="system">Match Windows (light or dark)</option>
+                    <option value="dark">Dark</option>
+                    <option value="light">Light</option>
+                    <option value="oled">Black (OLED)</option>
+                  </select>
+                  <select
+                    className="input"
+                    value={accent}
+                    onChange={(e) => {
+                      const a = e.target.value as AccentChoice;
+                      setAccent(a);
+                      saveAndApply(theme, a);
+                    }}
+                  >
+                    <option value="sky">Blue accent</option>
+                    <option value="green">Green accent</option>
+                    <option value="violet">Violet accent</option>
+                    <option value="orange">Orange accent</option>
+                  </select>
+                </div>
+              </div>
+              <div className="field">
                 <label>Device Name</label>
                 <input
                   className="input"
@@ -1064,6 +1161,14 @@ export default function App() {
               <button className="btn primary" onClick={() => void handleSaveConfig()}>
                 Save Settings
               </button>
+              <div className="field" style={{ marginTop: 20 }}>
+                <label>Updates{version ? ` (this is version ${version})` : ""}</label>
+                <div className="row">
+                  <button className="btn" disabled={updateBusy} onClick={() => void handleCheckUpdate()}>
+                    <RefreshCw size={13} /> Check for updates
+                  </button>
+                </div>
+              </div>
             </div>
           )}
         </main>

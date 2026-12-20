@@ -8,6 +8,7 @@ import type {
   PairingPrompt,
   PeerInfo,
   ReceivedText,
+  UpdateInfo,
   RemoteEntry,
   TransferJob,
 } from "./types";
@@ -58,6 +59,8 @@ export const api = {
   sendText: (peerId: string, text: string) => invoke<void>("send_text", { peerId, text }),
   onTextReceived: (cb: (t: ReceivedText) => void): Promise<UnlistenFn> =>
     listen<ReceivedText>("text-received", (e) => cb(e.payload)),
+  checkForUpdate: () => invoke<UpdateInfo | null>("check_for_update"),
+  installUpdate: () => invoke<void>("install_update"),
   getHistory: () => invoke<HistoryEntry[]>("get_history"),
   clearHistory: () => invoke<void>("clear_history"),
   onIncomingRequest: (cb: (r: IncomingRequest) => void): Promise<UnlistenFn> =>

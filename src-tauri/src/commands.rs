@@ -491,3 +491,48 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 }
+
+/// An update found by `check_for_update`, kept until the user chooses to install it.
+#[derive(Default)]
+pub struct PendingUpdate(pub std::sync::Mutex<Option<tauri_plugin_updater::Update>>);
+
+#[derive(Debug, Clone, Serialize)]
+pub struct UpdateInfo {
+    pub version: String,
+    pub current: String,
+    pub notes: Option<String>,
+}
+
+/// Look for a newer release. `Ok(None)` means this is the latest version.
+#[tauri::command]
+pub async fn check_for_update(app: AppHandle, pending: State<'_, PendingUpdate>) -> Result<Option<UpdateInfo>> {
+    use tauri_plugin_updater::UpdaterExt;
+    let updater = app
+        .updater()
+        .map_err(|e| WireLinkError::Protocol(format!("Updates are not set up: {e}")))?;
+    match updater.check().await {
+        Ok(Some(u)) => {
+            let info = UpdateInfo { version: u.version.clone(), current: u.current_version.clone(), notes: u.body.clone() };
+            if let Ok(mut slot) = pending.0.lock() {
+                *slot = Some(u);
+            }
+            Ok(Some(info))
+        }
+        Ok(None) => Ok(None),
+        Err(e) => Err(WireLinkError::Protocol(format!("Could not check for updates: {e}"))),
+    }
+}
+
+/// Download and install the update found earlier, then restart.
+#[tauri::command]
+pub async fn install_update(app: AppHandle, pending: State<'_, PendingUpdate>) -> Result<()> {
+    let update = pending.0.lock().ok().and_then(|mut s| s.take());
+    let Some(update) = update else {
+        return Err(WireLinkError::Protocol("Check for updates first".into()));
+    };
+    update
+        .download_and_install(|_, _| {}, || {})
+        .await
+        .map_err(|e| WireLinkError::Protocol(format!("Update failed: {e}")))?;
+    app.restart()
+}

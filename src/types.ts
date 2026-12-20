@@ -138,3 +138,9 @@ export interface ReceivedText {
   text: string;
   received_epoch: number;
 }
+
+export interface UpdateInfo {
+  version: string;
+  current: string;
+  notes?: string | null;
+}

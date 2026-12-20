@@ -43,5 +43,16 @@
         "installerHooks": "windows/hooks.nsh"
       }
     }
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEQxN0ZCOEM4NkRFQTEzNzMKUldSekUrcHR5TGgvMGMyblpMUEZ5R3Z6bHlpMUNWVGV6a3BLcDdZYVNPOENxaDFUUmZUUFJSN1oK",
+      "endpoints": [
+        "https://github.com/nah1121/wirelink/releases/latest/download/latest.json"
+      ],
+      "windows": {
+        "installMode": "passive"
+      }
+    }
   }
 }

@@ -66,6 +66,8 @@ pub fn run() {
         }))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .manage(commands::PendingUpdate::default())
         .plugin(tauri_plugin_autostart::init(
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
             Some(vec!["--minimized"]),
@@ -230,6 +232,8 @@ pub fn run() {
             commands::fix_adapter_ip,
             commands::respond_incoming,
             commands::send_text,
+            commands::check_for_update,
+            commands::install_update,
             commands::get_history,
             commands::clear_history,
         ])
