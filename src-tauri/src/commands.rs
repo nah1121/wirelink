@@ -3,7 +3,7 @@ use crate::error::{Result, WireLinkError};
 use crate::network::diagnostics::{build_diagnostics, DiagnosticReport};
 use crate::network::discovery::PeerInfo;
 use crate::privilege::apply_cable_optimizations;
-use crate::protocol::client::{browse_remote, mkdir_remote, new_send_job, pull_file, push_file};
+use crate::protocol::client::{browse_remote, mkdir_remote, new_send_job, pull_file, push_file, send_text_remote};
 use crate::protocol::frames::{BatchInfo, RemoteEntry};
 use crate::transfer::history::HistoryEntry;
 use crate::security::pairing;
@@ -412,6 +412,12 @@ pub async fn fix_adapter_ip(interface_name: String) -> Result<String> {
     })
     .await
     .map_err(|e| WireLinkError::Protocol(e.to_string()))?
+}
+
+#[tauri::command]
+pub async fn send_text(state: State<'_, AppState>, peer_id: String, text: String) -> Result<()> {
+    let peer = find_peer(&state, &peer_id)?;
+    send_text_remote(&peer, &text).await
 }
 
 /// The user's answer to an incoming-transfer prompt.

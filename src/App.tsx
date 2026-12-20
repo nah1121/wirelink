@@ -30,6 +30,7 @@ import type {
   IncomingRequest,
   PairingPrompt,
   PeerInfo,
+  ReceivedText,
   RemoteEntry,
   TransferJob,
 } from "./types";
@@ -136,6 +137,8 @@ export default function App() {
   const [statusMessage, setStatusMessage] = useState<string>("");
   const [pairingPrompt, setPairingPrompt] = useState<PairingPrompt | null>(null);
   const [dragging, setDragging] = useState(false);
+  const [draft, setDraft] = useState("");
+  const [texts, setTexts] = useState<ReceivedText[]>([]);
   const [incoming, setIncoming] = useState<IncomingRequest[]>([]);
   const [history, setHistory] = useState<HistoryEntry[]>([]);
 
@@ -153,6 +156,7 @@ export default function App() {
     void api
       .onIncomingRequest((r) => setIncoming((q) => (q.some((x) => x.request_id === r.request_id) ? q : [...q, r])))
       .then((fn) => unsubs.push(fn));
+    void api.onTextReceived((t) => setTexts((l) => [t, ...l].slice(0, 20))).then((fn) => unsubs.push(fn));
     void api
       .onIncomingClosed((id) => setIncoming((q) => q.filter((x) => x.request_id !== id)))
       .then((fn) => unsubs.push(fn));
@@ -208,6 +212,26 @@ export default function App() {
       });
     return () => off?.();
   }, []);
+
+  async function pasteIntoDraft() {
+    try {
+      setDraft(await navigator.clipboard.readText());
+    } catch {
+      setStatusMessage("The clipboard could not be read. Paste into the box with Ctrl+V instead.");
+    }
+  }
+
+  async function sendDraft() {
+    if (!selectedPeer || !draft.trim()) return;
+    setStatusMessage(`Sending text to ${selectedPeer.device_name}... waiting for them to accept.`);
+    try {
+      await api.sendText(selectedPeer.device_id, draft);
+      setDraft("");
+      setStatusMessage(`Text delivered to ${selectedPeer.device_name}.`);
+    } catch (e) {
+      setStatusMessage(`Text not sent: ${String(e)}`);
+    }
+  }
 
   async function answerIncoming(req: IncomingRequest, accept: boolean) {
     setIncoming((q) => q.filter((x) => x.request_id !== req.request_id));
@@ -547,6 +571,60 @@ export default function App() {
                   </div>
                 </div>
               </div>
+
+              <div className="card">
+                <div className="card-header">
+                  <div className="card-title">Send text or clipboard</div>
+                  <button className="btn" onClick={() => void pasteIntoDraft()}>
+                    Paste clipboard
+                  </button>
+                </div>
+                <textarea
+                  className="input"
+                  rows={3}
+                  style={{ width: "100%", resize: "vertical" }}
+                  placeholder="Type or paste text to send to the other PC..."
+                  value={draft}
+                  onChange={(e) => setDraft(e.target.value)}
+                />
+                <div className="row" style={{ marginTop: 8 }}>
+                  <button
+                    className="btn primary"
+                    disabled={!selectedPeer?.trusted || !draft.trim()}
+                    onClick={() => void sendDraft()}
+                  >
+                    <Send size={14} /> Send text
+                  </button>
+                </div>
+              </div>
+
+              {texts.length > 0 && (
+                <div className="card">
+                  <div className="card-header">
+                    <div className="card-title">Received text</div>
+                    <button className="btn" onClick={() => setTexts([])}>
+                      Clear
+                    </button>
+                  </div>
+                  {texts.map((t) => (
+                    <div key={t.id} className="transfer-row">
+                      <div className="row-between">
+                        <span className="muted">
+                          From {t.peer_name} · {formatWhen(t.received_epoch)}
+                        </span>
+                        <button
+                          className="btn"
+                          style={{ padding: "2px 8px" }}
+                          onClick={() => void navigator.clipboard.writeText(t.text).then(() => setStatusMessage("Copied."))}
+                        >
+                          Copy
+                        </button>
+                      </div>
+                      <div style={{ whiteSpace: "pre-wrap", wordBreak: "break-word" }}>{t.text}</div>
+                    </div>
+                  ))}
+                </div>
+              )}
 
               <div className="card">
                 <div className="card-header">
@@ -964,14 +1042,18 @@ export default function App() {
       {currentPrompt && (
         <div className="modal-backdrop">
           <div className="modal">
-            <h3 style={{ marginBottom: 8 }}>Incoming files</h3>
+            <h3 style={{ marginBottom: 8 }}>
+              {currentPrompt.kind === "text" ? "Incoming text" : "Incoming files"}
+            </h3>
             <p style={{ marginBottom: 6 }}>
               <strong>{currentPrompt.peer_name}</strong> wants to send you{" "}
+              {currentPrompt.kind === "text" ? "a message: " : ""}
               <strong>{currentPrompt.label}</strong>
             </p>
             <p className="muted" style={{ marginBottom: 14 }}>
-              {currentPrompt.file_count} file{currentPrompt.file_count === 1 ? "" : "s"} ·{" "}
-              {formatBytes(currentPrompt.total_bytes)}
+              {currentPrompt.kind === "text"
+                ? formatBytes(currentPrompt.total_bytes)
+                : `${currentPrompt.file_count} file${currentPrompt.file_count === 1 ? "" : "s"} · ${formatBytes(currentPrompt.total_bytes)}`}
               {incoming.length > 1 ? ` · ${incoming.length - 1} more waiting` : ""}
             </p>
             <div className="row-between">
