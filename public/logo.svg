@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024" role="img" aria-label="WireLink">
+  <title>WireLink</title>
+  <defs>
+    <!-- Only the gap between the two tiles: the dark edge keeps the white link visible on light backgrounds. -->
+    <clipPath id="gap"><rect x="470" y="0" width="84" height="1024"/></clipPath>
+  </defs>
+  <rect x="76" y="308" width="394" height="408" rx="88" ry="88" fill="#38baf6"/>
+  <rect x="554" y="308" width="394" height="408" rx="88" ry="88" fill="#3bb64e"/>
+  <line x1="234" y1="512" x2="790" y2="512" stroke="#0d1017" stroke-width="112" clip-path="url(#gap)"/>
+  <g fill="none" stroke="#ffffff" stroke-width="78" stroke-linecap="round" stroke-linejoin="round">
+    <line x1="234" y1="512" x2="790" y2="512"/>
+    <polyline points="324,420 228,512 324,604"/>
+    <polyline points="700,420 796,512 700,604"/>
+  </g>
+</svg>

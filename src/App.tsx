@@ -22,6 +22,7 @@ import {
   X,
 } from "lucide-react";
 import { api } from "./api";
+import { Loader, LogoMark } from "./components/Logo";
 import { loadAccent, loadTheme, saveAndApply } from "./theme";
 import type { AccentChoice, ThemeChoice } from "./theme";
 import type {
@@ -143,6 +144,10 @@ export default function App() {
   const [dragging, setDragging] = useState(false);
   const [theme, setTheme] = useState<ThemeChoice>(loadTheme());
   const [accent, setAccent] = useState<AccentChoice>(loadAccent());
+  const [booted, setBooted] = useState(false);
+  const [splashGone, setSplashGone] = useState(false);
+  const [browseLoading, setBrowseLoading] = useState(false);
+  const [textBusy, setTextBusy] = useState(false);
   const [update, setUpdate] = useState<UpdateInfo | null>(null);
   const [version, setVersion] = useState("");
   const [updateBusy, setUpdateBusy] = useState(false);
@@ -154,7 +159,11 @@ export default function App() {
   const selectedPeer = peers.find((p) => p.device_id === selectedPeerId) ?? peers[0] ?? null;
 
   useEffect(() => {
-    void refreshAll();
+    // Show the splash for at least a moment so it never just flashes.
+    void Promise.all([refreshAll(), new Promise((r) => setTimeout(r, 1400))]).then(() => {
+      setBooted(true);
+      window.setTimeout(() => setSplashGone(true), 350);
+    });
     const unsubs: Array<() => void> = [];
     void api.onDiagnosticsUpdated(setDiag).then((fn) => unsubs.push(fn));
     void api.onPeersUpdated((list) => {
@@ -269,13 +278,16 @@ export default function App() {
 
   async function sendDraft() {
     if (!selectedPeer || !draft.trim()) return;
-    setStatusMessage(`Sending text to ${selectedPeer.device_name}... waiting for them to accept.`);
+    setStatusMessage("");
+    setTextBusy(true);
     try {
       await api.sendText(selectedPeer.device_id, draft);
       setDraft("");
       setStatusMessage(`Text delivered to ${selectedPeer.device_name}.`);
     } catch (e) {
       setStatusMessage(`Text not sent: ${String(e)}`);
+    } finally {
+      setTextBusy(false);
     }
   }
 
@@ -319,12 +331,15 @@ export default function App() {
   }
 
   async function loadRemoteDir(peerId: string, path: string) {
+    setBrowseLoading(true);
     try {
       const list = await api.browseRemoteDir(peerId, path);
       setEntries(list);
       setStatusMessage("");
     } catch (e) {
       setStatusMessage(`Browse failed: ${String(e)}`);
+    } finally {
+      setBrowseLoading(false);
     }
   }
 
@@ -443,7 +458,7 @@ export default function App() {
     <div className="app-shell">
       <header className="topbar">
         <div className="brand">
-          <Cable className="brand-icon" size={20} />
+          <LogoMark size={24} />
           <span>WireLink</span>
           <span className="badge neutral">Cable-Only · TLS 1.3 · BLAKE3</span>
         </div>
@@ -502,9 +517,11 @@ export default function App() {
           <div>
             <div className="section-label">Connected Cable Peers ({peers.length})</div>
             {peers.length === 0 ? (
-              <p className="muted" style={{ fontSize: 12 }}>
-                No peer detected yet. Plug in a USB4/Thunderbolt cable or Ethernet/USB–RJ45 cable and open WireLink on both computers.
-              </p>
+              <Loader
+                compact
+                label="Looking for another PC..."
+                hint="Plug in a USB4/Thunderbolt cable or Ethernet/USB–RJ45 cable and open WireLink on both computers."
+              />
             ) : (
               peers.map((peer) => (
                 <div
@@ -654,11 +671,17 @@ export default function App() {
                 <div className="row" style={{ marginTop: 8 }}>
                   <button
                     className="btn primary"
-                    disabled={!selectedPeer?.trusted || !draft.trim()}
+                    disabled={!selectedPeer?.trusted || !draft.trim() || textBusy}
                     onClick={() => void sendDraft()}
                   >
                     <Send size={14} /> Send text
                   </button>
+                  {textBusy && (
+                    <Loader
+                      compact
+                      label={`Waiting for ${selectedPeer?.device_name ?? "the other PC"} to accept...`}
+                    />
+                  )}
                 </div>
               </div>
 
@@ -748,9 +771,13 @@ export default function App() {
                             )}
                           </div>
                         </div>
-                        <div className="progress-track">
-                          <div className={fillClass} style={{ width: `${pct}%` }} />
-                        </div>
+                        {job.status === "awaiting_approval" ? (
+                          <Loader compact label={`Waiting for ${job.peer_name} to accept...`} />
+                        ) : (
+                          <div className="progress-track">
+                            <div className={fillClass} style={{ width: `${pct}%` }} />
+                          </div>
+                        )}
                         {job.blake3_hex && (
                           <div className="mono muted">BLAKE3: {job.blake3_hex.slice(0, 24)}…</div>
                         )}
@@ -828,6 +855,9 @@ export default function App() {
                       <FolderPlus size={14} /> Create Folder
                     </button>
                   </div>
+                  {browseLoading && entries.length === 0 && (
+                    <Loader label={`Opening ${selectedPeer?.device_name ?? "the other PC"}'s folder...`} />
+                  )}
                   <table className="table">
                     <thead>
                       <tr>
@@ -840,7 +870,7 @@ export default function App() {
                       {entries.length === 0 ? (
                         <tr>
                           <td colSpan={3} className="muted">
-                            Folder is empty.
+                            {browseLoading ? "" : "Folder is empty."}
                           </td>
                         </tr>
                       ) : (
@@ -1173,6 +1203,12 @@ export default function App() {
           )}
         </main>
       </div>
+
+      {!splashGone && (
+        <div className={`splash ${booted ? "leaving" : ""}`}>
+          <Loader label="Starting WireLink" hint="Scanning the cable for another computer..." />
+        </div>
+      )}
 
       {currentPrompt && (
         <div className="modal-backdrop">
