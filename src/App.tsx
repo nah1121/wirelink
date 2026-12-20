@@ -1,5 +1,6 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
 import {
   ArrowLeftRight,
   Cable,
@@ -134,6 +135,7 @@ export default function App() {
   const [newDirName, setNewDirName] = useState<string>("");
   const [statusMessage, setStatusMessage] = useState<string>("");
   const [pairingPrompt, setPairingPrompt] = useState<PairingPrompt | null>(null);
+  const [dragging, setDragging] = useState(false);
   const [incoming, setIncoming] = useState<IncomingRequest[]>([]);
   const [history, setHistory] = useState<HistoryEntry[]>([]);
 
@@ -173,6 +175,39 @@ export default function App() {
   useEffect(() => {
     if (tab === "history") void api.getHistory().then(setHistory).catch(() => undefined);
   }, [tab, finishedCount]);
+
+  // Drag files or folders from Explorer / Finder onto the window to send them.
+  const dropTarget = useRef<{ peerId: string | null; subdir: string }>({ peerId: null, subdir: "" });
+  dropTarget.current = {
+    peerId: selectedPeer?.trusted ? selectedPeer.device_id : null,
+    subdir: tab === "browse" ? remotePath : "",
+  };
+  useEffect(() => {
+    let off: (() => void) | undefined;
+    void getCurrentWebview()
+      .onDragDropEvent((event) => {
+        const t = event.payload.type;
+        if (t === "enter" || t === "over") setDragging(true);
+        else if (t === "leave") setDragging(false);
+        else if (t === "drop") {
+          setDragging(false);
+          const { peerId, subdir } = dropTarget.current;
+          if (!peerId) {
+            setStatusMessage("Pair with a PC and select it before dropping files.");
+            return;
+          }
+          if (event.payload.paths.length === 0) return;
+          void api
+            .sendPaths(peerId, event.payload.paths, subdir)
+            .then((jobs) => setStatusMessage(`Queued ${jobs.length} file(s)`))
+            .catch((e) => setStatusMessage(`Send failed: ${String(e)}`));
+        }
+      })
+      .then((fn) => {
+        off = fn;
+      });
+    return () => off?.();
+  }, []);
 
   async function answerIncoming(req: IncomingRequest, accept: boolean) {
     setIncoming((q) => q.filter((x) => x.request_id !== req.request_id));
@@ -252,7 +287,7 @@ export default function App() {
     if (!selected) return;
     const paths = Array.isArray(selected) ? selected : [selected];
     try {
-      await api.sendFiles(selectedPeer.device_id, paths, targetSubdir);
+      await api.sendPaths(selectedPeer.device_id, paths, targetSubdir);
       setStatusMessage(`Queued ${paths.length} file(s) to ${selectedPeer.device_name}`);
       if (tab !== "transfer") setTab("transfer");
     } catch (e) {
@@ -269,8 +304,8 @@ export default function App() {
     });
     if (!selected || Array.isArray(selected)) return;
     try {
-      await api.sendFolder(selectedPeer.device_id, selected, targetSubdir);
-      setStatusMessage(`Sent folder recursively to ${selectedPeer.device_name}`);
+      const jobs = await api.sendPaths(selectedPeer.device_id, [selected], targetSubdir);
+      setStatusMessage(`Queued ${jobs.length} file(s) from the folder for ${selectedPeer.device_name}`);
       if (tab !== "transfer") setTab("transfer");
     } catch (e) {
       setStatusMessage(`Folder send failed: ${String(e)}`);
@@ -484,7 +519,7 @@ export default function App() {
           {tab === "transfer" && (
             <>
               <div className="card">
-                <div className="dropzone">
+                <div className={`dropzone ${dragging ? "dragging" : ""}`}>
                   <Upload size={26} color="var(--accent)" />
                   <div style={{ color: "var(--text)", fontWeight: 500 }}>
                     {selectedPeer
@@ -492,7 +527,7 @@ export default function App() {
                       : "Connect a peer over USB4/Thunderbolt or Ethernet to start transferring"}
                   </div>
                   <div style={{ fontSize: 12 }}>
-                    Streams strictly over the cable in 1 MB chunks with BLAKE3 resume verification.
+                    Drag files or folders here, or use the buttons. The other PC is asked once per send.
                   </div>
                   <div className="row">
                     <button
@@ -548,6 +583,18 @@ export default function App() {
                               </span>
                             )}
                             <span className="badge neutral">{STATUS_LABEL[job.status] ?? job.status}</span>
+                            {job.direction === "send" &&
+                              ["failed", "cancelled", "declined"].includes(job.status) && (
+                                <button
+                                  className="btn"
+                                  style={{ padding: "2px 8px" }}
+                                  onClick={() =>
+                                    void api.retryTransfer(job.id).catch((e) => setStatusMessage(String(e)))
+                                  }
+                                >
+                                  Retry
+                                </button>
+                              )}
                             {CANCELLABLE.has(job.status) && (
                               <button
                                 className="btn danger"

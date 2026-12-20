@@ -211,6 +211,10 @@ impl TransferManager {
             .unwrap_or(false)
     }
 
+    pub fn get(&self, id: &str) -> Option<TransferJob> {
+        self.store.lock().ok().and_then(|s| s.jobs.get(id).cloned())
+    }
+
     /// Newest first.
     pub fn list(&self) -> Vec<TransferJob> {
         let Ok(s) = self.store.lock() else { return Vec::new() };
