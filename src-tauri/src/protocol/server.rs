@@ -4,14 +4,13 @@ use crate::network::interface::is_peer_on_cable;
 use crate::protocol::frames::{read_json_frame, write_json_frame, RemoteEntry, RequestFrame, ResponseFrame};
 use crate::security::path_guard::resolve_safe_path;
 use crate::security::tls::DeviceIdentity;
-use crate::transfer::hasher::{blake3_file_hex_async, check_free_space, part_path_for, CHUNK_SIZE};
+use crate::transfer::hasher::{check_free_space, part_path_for};
 use crate::transfer::manager::{TransferDirection, TransferJob, TransferManager, TransferStatus};
-use std::fs::{self, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use crate::transfer::pipeline::{hash_prefix_async, recv_file, send_file};
+use std::fs;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, UNIX_EPOCH};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 /// Listen on IPv6 and IPv4 at once (dual-stack) so both zero-config `fe80::` links and
@@ -88,6 +87,8 @@ pub async fn run_server(
             log::warn!("Too many open connections; dropping {peer_addr}");
             continue;
         };
+        let _ = stream.set_nodelay(true);
+        crate::protocol::tune_socket(&stream);
         let acceptor = acceptor.clone();
         let cfg = cfg.clone();
         let fp = identity.fingerprint_sha256.clone();
@@ -193,7 +194,6 @@ where
         RequestFrame::PushFileInit {
             relative_path,
             total_bytes,
-            blake3_hex,
         } => {
             let final_path = resolve_safe_path(&download_dir, &relative_path)?;
             if let Some(parent) = final_path.parent() {
@@ -238,43 +238,47 @@ where
 
             write_json_frame(stream, &ResponseFrame::PushReady { resume_offset }).await?;
 
-            let mut file = OpenOptions::new()
-                .create(true)
-                .write(true)
-                .open(&part_path)?;
-            file.seek(SeekFrom::Start(resume_offset))?;
-
-            let mut received = resume_offset;
-            let mut buf = vec![0u8; CHUNK_SIZE];
+            // Hash only the part already on disk (resume); the rest is hashed as it arrives.
+            let hasher = hash_prefix_async(part_path.clone(), resume_offset).await?;
             let started = Instant::now();
-
-            while received < total_bytes {
-                if transfers.is_cancelled(&job_id) {
-                    return Err(WireLinkError::Cancelled);
-                }
-                let remaining = (total_bytes - received) as usize;
-                let to_read = remaining.min(CHUNK_SIZE);
-                let n = stream.read(&mut buf[..to_read]).await?;
-                if n == 0 {
-                    transfers.mark_failed(&job_id, "Connection dropped (resumable via .wirelink.part)".into());
+            let received = recv_file(
+                stream,
+                &part_path,
+                resume_offset,
+                total_bytes,
+                hasher,
+                |got| {
+                    let elapsed = started.elapsed().as_secs_f64().max(0.05);
+                    let speed = ((got - resume_offset) as f64 / elapsed) as u64;
+                    transfers.update_progress(&job_id, got, speed, TransferStatus::Transferring);
                     on_transfers(transfers.list());
-                    return Err(WireLinkError::Protocol("Unexpected EOF during upload".into()));
+                },
+                || transfers.is_cancelled(&job_id),
+            )
+            .await;
+            let actual = match received {
+                Ok(h) => h,
+                Err(e) => {
+                    transfers.mark_failed(&job_id, format!("{e} (resumable via .wirelink.part)"));
+                    on_transfers(transfers.list());
+                    return Err(e);
                 }
-                file.write_all(&buf[..n])?;
-                received += n as u64;
-                let elapsed = started.elapsed().as_secs_f64().max(0.05);
-                let speed = ((received - resume_offset) as f64 / elapsed) as u64;
-                transfers.update_progress(&job_id, received, speed, TransferStatus::Transferring);
-                on_transfers(transfers.list());
-            }
-            file.flush()?;
-            drop(file);
+            };
 
             transfers.update_progress(&job_id, total_bytes, 0, TransferStatus::Verifying);
             on_transfers(transfers.list());
 
-            let actual = blake3_file_hex_async(part_path.clone()).await?;
+            // The sender's digest follows the data.
+            let blake3_hex = match tokio::time::timeout(REQUEST_TIMEOUT, read_json_frame::<_, RequestFrame>(stream))
+                .await
+                .map_err(|_| WireLinkError::Protocol("Timed out waiting for the file digest".into()))??
+            {
+                RequestFrame::PushDone { blake3_hex } => blake3_hex,
+                _ => return Err(WireLinkError::Protocol("Expected the file digest after the data".into())),
+            };
             if !actual.eq_ignore_ascii_case(&blake3_hex) {
+                // Drop the partial file so a retry starts clean instead of resuming corrupt data.
+                let _ = fs::remove_file(&part_path);
                 let err = WireLinkError::ChecksumMismatch {
                     expected: blake3_hex,
                     actual,
@@ -298,6 +302,15 @@ where
             )
             .await?;
         }
+        RequestFrame::PushDone { .. } => {
+            write_json_frame(
+                stream,
+                &ResponseFrame::Error {
+                    message: "Unexpected digest without an upload".into(),
+                },
+            )
+            .await?;
+        }
         RequestFrame::PullFile {
             relative_path,
             offset,
@@ -317,7 +330,6 @@ where
             let meta = fs::metadata(&src_path)?;
             let total_bytes = meta.len();
             let start_offset = offset.min(total_bytes);
-            let blake3_hex = blake3_file_hex_async(src_path.clone()).await?;
             let file_name = src_path
                 .file_name()
                 .and_then(|n| n.to_str())
@@ -329,23 +341,23 @@ where
                 &ResponseFrame::PullReady {
                     file_name,
                     total_bytes,
-                    blake3_hex,
                     start_offset,
                 },
             )
             .await?;
 
-            let mut file = fs::File::open(&src_path)?;
-            file.seek(SeekFrom::Start(start_offset))?;
-            let mut buf = vec![0u8; CHUNK_SIZE];
-            loop {
-                let n = file.read(&mut buf)?;
-                if n == 0 {
-                    break;
-                }
-                stream.write_all(&buf[..n]).await?;
-            }
-            stream.flush().await?;
+            // Stream immediately; the digest of the whole file follows the data.
+            let hasher = hash_prefix_async(src_path.clone(), start_offset).await?;
+            let blake3_hex =
+                send_file(stream, &src_path, start_offset, total_bytes, hasher, |_| {}, || false).await?;
+            write_json_frame(
+                stream,
+                &ResponseFrame::Ok {
+                    message: "Sent".into(),
+                    blake3_hex: Some(blake3_hex),
+                },
+            )
+            .await?;
         }
     }
 
