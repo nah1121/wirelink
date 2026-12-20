@@ -118,6 +118,9 @@ export interface AppConfig {
   auto_accept: boolean;
   duplicate_policy: DuplicatePolicy;
   history_enabled: boolean;
+  start_with_windows: boolean;
+  close_to_tray: boolean;
+  notifications: boolean;
 }
 
 export interface PairingPrompt {

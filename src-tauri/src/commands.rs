@@ -44,9 +44,13 @@ pub fn get_config(state: State<'_, AppState>) -> Result<AppConfig> {
 }
 
 #[tauri::command]
-pub fn save_config(state: State<'_, AppState>, config: AppConfig) -> Result<AppConfig> {
+pub fn save_config(app: AppHandle, state: State<'_, AppState>, config: AppConfig) -> Result<AppConfig> {
     std::fs::create_dir_all(&config.shared_dir)?;
     std::fs::create_dir_all(&config.download_dir)?;
+    // Change the system setting first so a failure leaves the saved settings untouched.
+    crate::desktop::apply_autostart(&app, config.start_with_windows).map_err(|e| {
+        WireLinkError::Protocol(format!("Could not change \"start with Windows\": {e}"))
+    })?;
     config.save()?;
     state.history.set_enabled(config.history_enabled);
     let mut guard = state.config.lock().map_err(|_| WireLinkError::Protocol("Lock error".into()))?;

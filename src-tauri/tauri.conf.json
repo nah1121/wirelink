@@ -12,11 +12,12 @@
   "app": {
     "windows": [
       {
-        "title": "WireLink \u2014 Cable-Only Transfer",
+        "title": "WireLink — Cable-Only Transfer",
         "width": 1080,
         "height": 700,
         "minWidth": 820,
-        "minHeight": 540
+        "minHeight": 540,
+        "visible": false
       }
     ],
     "security": {
