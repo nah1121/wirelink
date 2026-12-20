@@ -32,6 +32,9 @@ pub enum WireLinkError {
 
     #[error("Cancelled")]
     Cancelled,
+
+    #[error("{0}")]
+    Declined(String),
 }
 
 impl Serialize for WireLinkError {

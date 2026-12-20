@@ -11,6 +11,17 @@ pub struct RemoteEntry {
     pub modified_epoch: u64,
 }
 
+/// Describes the whole send (one file, several files or a folder) so the receiver can ask
+/// the user once instead of once per file.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BatchInfo {
+    pub id: String,
+    /// File name, folder name or "N files".
+    pub label: String,
+    pub file_count: u32,
+    pub total_bytes: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum RequestFrame {
@@ -25,6 +36,8 @@ pub enum RequestFrame {
     PushFileInit {
         relative_path: String,
         total_bytes: u64,
+        #[serde(default)]
+        batch: Option<BatchInfo>,
     },
     /// Sent after the last data byte of an upload; carries the BLAKE3 digest of the whole file.
     PushDone {
@@ -51,6 +64,10 @@ pub enum ResponseFrame {
     PushReady {
         resume_offset: u64,
     },
+    /// The user on the receiving PC declined (or did not answer in time).
+    Declined,
+    /// The file already exists there and the receiver's policy is to skip duplicates.
+    Skipped,
     PullReady {
         file_name: String,
         total_bytes: u64,

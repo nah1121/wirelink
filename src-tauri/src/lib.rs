@@ -10,7 +10,9 @@ pub mod transfer;
 use crate::config::AppConfig;
 use crate::network::diagnostics::build_diagnostics;
 use crate::network::discovery::{run_discovery_loop, DiscoveryBeacon, PeerInfo};
-use crate::protocol::server::run_server;
+use crate::protocol::server::{run_server, ServerContext};
+use crate::transfer::approvals::{ApprovalEvent, Approvals};
+use crate::transfer::history::History;
 use crate::security::pairing;
 use crate::security::tls::DeviceIdentity;
 use crate::transfer::manager::{TransferJob, TransferManager};
@@ -24,6 +26,8 @@ pub struct AppState {
     pub peers: Arc<Mutex<HashMap<String, PeerInfo>>>,
     pub transfers: TransferManager,
     pub identity: DeviceIdentity,
+    pub approvals: Approvals,
+    pub history: History,
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -38,13 +42,17 @@ pub fn run() {
     crate::security::tls::set_local_identity(identity.clone());
     let cfg_arc = Arc::new(Mutex::new(cfg.clone()));
     let peers_arc = Arc::new(Mutex::new(HashMap::new()));
-    let transfers = TransferManager::new();
+    let history = History::load(cfg.history_enabled);
+    let transfers = TransferManager::with_history(history.clone());
+    let approvals = Approvals::new();
 
     let state = AppState {
         config: cfg_arc.clone(),
         peers: peers_arc.clone(),
         transfers: transfers.clone(),
         identity: identity.clone(),
+        approvals: approvals.clone(),
+        history: history.clone(),
     };
 
     tauri::Builder::default()
@@ -91,11 +99,29 @@ pub fn run() {
             let cfg_srv = cfg_arc.clone();
             let id_srv = identity.clone();
             let tm_srv = transfers.clone();
+            let peers_srv = peers_arc.clone();
+            let approvals_srv = approvals.clone();
             tauri::async_runtime::spawn(async move {
+                let handle_tx = handle_srv.clone();
                 let on_tx = Arc::new(move |jobs: Vec<TransferJob>| {
-                    let _ = handle_srv.emit("transfers-updated", jobs);
+                    let _ = handle_tx.emit("transfers-updated", jobs);
                 });
-                if let Err(e) = run_server(cfg_srv, id_srv, tm_srv, on_tx).await {
+                let on_approval = Arc::new(move |ev: ApprovalEvent| match ev {
+                    ApprovalEvent::Open(req) => {
+                        let _ = handle_srv.emit("incoming-request", req);
+                    }
+                    ApprovalEvent::Closed(id) => {
+                        let _ = handle_srv.emit("incoming-closed", id);
+                    }
+                });
+                let ctx = ServerContext {
+                    transfers: tm_srv,
+                    on_transfers: on_tx,
+                    peers: peers_srv,
+                    approvals: approvals_srv,
+                    on_approval,
+                };
+                if let Err(e) = run_server(cfg_srv, id_srv, ctx).await {
                     log::error!("WireLink server stopped: {e}");
                 }
             });
@@ -132,6 +158,9 @@ pub fn run() {
             commands::get_transfers,
             commands::cancel_transfer,
             commands::fix_adapter_ip,
+            commands::respond_incoming,
+            commands::get_history,
+            commands::clear_history,
         ])
         .run(tauri::generate_context!())
         .expect("error while running WireLink");

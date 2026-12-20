@@ -56,12 +56,15 @@ export interface RemoteEntry {
 export type TransferDirection = "send" | "receive";
 export type TransferStatus =
   | "queued"
+  | "awaiting_approval"
   | "hashing"
   | "transferring"
   | "verifying"
   | "completed"
   | "failed"
-  | "cancelled";
+  | "cancelled"
+  | "declined"
+  | "skipped";
 
 export interface TransferJob {
   id: string;
@@ -76,7 +79,31 @@ export interface TransferJob {
   status: TransferStatus;
   error?: string | null;
   resumed_from_byte: number;
+  saved_path?: string | null;
 }
+
+export interface IncomingRequest {
+  request_id: string;
+  peer_name: string;
+  kind: "files" | "text";
+  label: string;
+  file_count: number;
+  total_bytes: number;
+}
+
+export interface HistoryEntry {
+  id: string;
+  direction: TransferDirection;
+  peer_name: string;
+  file_name: string;
+  total_bytes: number;
+  status: TransferStatus;
+  error?: string | null;
+  saved_path?: string | null;
+  finished_epoch: number;
+}
+
+export type DuplicatePolicy = "rename" | "replace" | "skip";
 
 export interface AppConfig {
   device_id: string;
@@ -88,6 +115,9 @@ export interface AppConfig {
   target_usb4_mtu: number;
   require_pairing_pin: boolean;
   trusted_peers: Record<string, string>;
+  auto_accept: boolean;
+  duplicate_policy: DuplicatePolicy;
+  history_enabled: boolean;
 }
 
 export interface PairingPrompt {

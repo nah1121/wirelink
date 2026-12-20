@@ -1,10 +1,13 @@
 use crate::error::{Result, WireLinkError};
 use crate::network::discovery::PeerInfo;
 use crate::network::interface::peer_socket_addr;
-use crate::protocol::frames::{read_json_frame, write_json_frame, RemoteEntry, RequestFrame, ResponseFrame};
+use crate::config::DuplicatePolicy;
+use crate::protocol::frames::{
+    read_json_frame, write_json_frame, BatchInfo, RemoteEntry, RequestFrame, ResponseFrame,
+};
 use crate::security::path_guard::{resolve_safe_path, sanitize_component};
 use crate::security::tls::DeviceIdentity;
-use crate::transfer::hasher::{check_free_space, part_path_for};
+use crate::transfer::hasher::{check_free_space, part_path_for, resolve_duplicate};
 use crate::transfer::manager::{TransferDirection, TransferJob, TransferManager, TransferStatus};
 use crate::transfer::pipeline::{hash_prefix_async, recv_file, send_file};
 use rustls::pki_types::ServerName;
@@ -80,6 +83,7 @@ pub async fn push_file(
     remote_subdir: &str,
     transfers: TransferManager,
     on_transfers: Arc<dyn Fn(Vec<TransferJob>) + Send + Sync>,
+    batch: Option<BatchInfo>,
 ) -> Result<TransferJob> {
     let file_name = local_path
         .file_name()
@@ -107,22 +111,64 @@ pub async fn push_file(
         status: TransferStatus::Transferring,
         error: None,
         resumed_from_byte: 0,
+        saved_path: None,
     };
     transfers.upsert(initial.clone());
     on_transfers(transfers.list());
 
-    let mut stream = connect_pinned(&peer).await?;
+    let mut stream = match connect_pinned(&peer).await {
+        Ok(s) => s,
+        Err(e) => {
+            transfers.mark_failed(&job_id, e.to_string());
+            on_transfers(transfers.list());
+            return Err(e);
+        }
+    };
     write_json_frame(
         &mut stream,
         &RequestFrame::PushFileInit {
             relative_path,
             total_bytes,
+            batch,
         },
     )
     .await?;
 
-    let resume_offset = match read_json_frame::<_, ResponseFrame>(&mut stream).await? {
+    // The other PC may be waiting for its user to accept; keep the Cancel button working meanwhile.
+    transfers.set_status(&job_id, TransferStatus::AwaitingApproval);
+    on_transfers(transfers.list());
+    let reply = {
+        let fut = read_json_frame::<_, ResponseFrame>(&mut stream);
+        tokio::pin!(fut);
+        loop {
+            tokio::select! {
+                r = &mut fut => break r,
+                _ = tokio::time::sleep(std::time::Duration::from_millis(400)) => {
+                    if transfers.is_cancelled(&job_id) {
+                        on_transfers(transfers.list());
+                        return Err(WireLinkError::Cancelled);
+                    }
+                }
+            }
+        }
+    };
+    let resume_offset = match reply? {
         ResponseFrame::PushReady { resume_offset } => resume_offset,
+        ResponseFrame::Declined => {
+            let msg = format!("{} declined the transfer", peer.device_name);
+            transfers.mark_declined(&job_id, msg.clone());
+            on_transfers(transfers.list());
+            return Err(WireLinkError::Declined(msg));
+        }
+        ResponseFrame::Skipped => {
+            transfers.mark_skipped(&job_id, format!("Already on {}; skipped", peer.device_name));
+            on_transfers(transfers.list());
+            return Ok(transfers
+                .list()
+                .into_iter()
+                .find(|j| j.id == job_id)
+                .unwrap_or(initial));
+        }
         ResponseFrame::Error { message } => {
             transfers.mark_failed(&job_id, message.clone());
             on_transfers(transfers.list());
@@ -130,6 +176,7 @@ pub async fn push_file(
         }
         other => return Err(WireLinkError::Protocol(format!("Unexpected response: {other:?}"))),
     };
+    transfers.set_status(&job_id, TransferStatus::Transferring);
 
     // Only a resumed upload needs a hash up front (of the part the peer already has).
     let hasher = if resume_offset > 0 {
@@ -185,6 +232,7 @@ pub async fn pull_file(
     peer: PeerInfo,
     remote_relative_path: &str,
     download_dir: &Path,
+    policy: DuplicatePolicy,
     transfers: TransferManager,
     on_transfers: Arc<dyn Fn(Vec<TransferJob>) + Send + Sync>,
 ) -> Result<TransferJob> {
@@ -193,6 +241,31 @@ pub async fn pull_file(
         fs::create_dir_all(parent)?;
     }
     let part_path = part_path_for(&final_path);
+    if !part_path.exists() && resolve_duplicate(&final_path, policy).is_none() {
+        let name = final_path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let job = TransferJob {
+            id: Uuid::new_v4().to_string(),
+            direction: TransferDirection::Receive,
+            peer_name: peer.device_name.clone(),
+            file_name: name,
+            relative_path: remote_relative_path.to_string(),
+            total_bytes: 0,
+            transferred_bytes: 0,
+            speed_bytes_per_sec: 0,
+            blake3_hex: None,
+            status: TransferStatus::Queued,
+            error: None,
+            resumed_from_byte: 0,
+            saved_path: None,
+        };
+        transfers.upsert(job.clone());
+        transfers.mark_skipped(&job.id, "Already exists here; skipped".into());
+        on_transfers(transfers.list());
+        return Ok(transfers.list().into_iter().find(|j| j.id == job.id).unwrap_or(job));
+    }
     let offset = if part_path.exists() {
         fs::metadata(&part_path)?.len()
     } else {
@@ -236,6 +309,7 @@ pub async fn pull_file(
         status: TransferStatus::Transferring,
         error: None,
         resumed_from_byte: start_offset,
+        saved_path: None,
     };
     transfers.upsert(initial.clone());
     on_transfers(transfers.list());
@@ -299,8 +373,13 @@ pub async fn pull_file(
         return Err(err);
     }
 
-    fs::rename(&part_path, &final_path)?;
-    transfers.mark_done(&job_id, actual);
+    let target = resolve_duplicate(&final_path, policy).unwrap_or_else(|| final_path.clone());
+    fs::rename(&part_path, &target)?;
+    let saved_name = target
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
+    transfers.mark_done_at(&job_id, actual, Some((saved_name, target.to_string_lossy().to_string())));
     on_transfers(transfers.list());
 
     Ok(transfers

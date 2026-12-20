@@ -9,6 +9,21 @@ pub const DEFAULT_TRANSFER_PORT: u16 = 54321;
 pub const DEFAULT_DISCOVERY_PORT: u16 = 54322;
 pub const DISCOVERY_MULTICAST_V4: &str = "239.255.77.76";
 
+/// What to do when an incoming file has the same name as one that already exists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DuplicatePolicy {
+    /// Keep both: the new file becomes `name (1).ext`.
+    #[default]
+    Rename,
+    Replace,
+    Skip,
+}
+
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     pub device_id: String,
@@ -23,6 +38,14 @@ pub struct AppConfig {
     pub require_pairing_pin: bool,
     /// Map of `device_id` -> pinned SHA-256 certificate fingerprint hex.
     pub trusted_peers: HashMap<String, String>,
+    /// Skip the accept/decline prompt for incoming files from paired PCs.
+    #[serde(default)]
+    pub auto_accept: bool,
+    #[serde(default)]
+    pub duplicate_policy: DuplicatePolicy,
+    /// Keep a log of finished transfers.
+    #[serde(default = "default_true")]
+    pub history_enabled: bool,
 }
 
 impl AppConfig {
@@ -78,6 +101,9 @@ impl AppConfig {
             target_usb4_mtu: 9000,
             require_pairing_pin: true,
             trusted_peers: HashMap::new(),
+            auto_accept: false,
+            duplicate_policy: DuplicatePolicy::Rename,
+            history_enabled: true,
         };
         cfg.save()?;
         Ok(cfg)
