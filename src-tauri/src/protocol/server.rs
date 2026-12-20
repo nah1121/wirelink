@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::{Instant, UNIX_EPOCH};
 use tokio::net::TcpListener;
 
 /// Listen on IPv6 and IPv4 at once (dual-stack) so both zero-config `fe80::` links and
@@ -56,6 +56,8 @@ pub struct ServerContext {
     pub approvals: Approvals,
     pub on_approval: Arc<dyn Fn(ApprovalEvent) + Send + Sync>,
     pub on_text: Arc<dyn Fn(ReceivedText) + Send + Sync>,
+    /// Called with (sender name, file name) after each file was saved.
+    pub on_received: Arc<dyn Fn(&str, &str) + Send + Sync>,
 }
 
 /// A text message that arrived and was accepted.
@@ -180,6 +182,7 @@ where
         approvals,
         on_approval,
         on_text,
+        on_received,
         ..
     } = ctx;
     let (device_id, device_name, shared_dir, download_dir, auto_accept, policy) = {
@@ -381,8 +384,9 @@ where
             transfers.mark_done_at(
                 &job_id,
                 actual.clone(),
-                Some((saved_name, target.to_string_lossy().to_string())),
+                Some((saved_name.clone(), target.to_string_lossy().to_string())),
             );
+            on_received(&peer_name, &saved_name);
             on_transfers(transfers.list());
 
             write_json_frame(
@@ -537,6 +541,7 @@ mod tests {
     use super::*;
     use crate::config::DuplicatePolicy;
     use crate::protocol::frames::BatchInfo;
+    use std::time::Duration;
     use tokio::io::AsyncWriteExt;
 
     struct Rig {
@@ -565,6 +570,9 @@ mod tests {
             auto_accept,
             duplicate_policy: policy,
             history_enabled: false,
+            start_with_windows: false,
+            close_to_tray: true,
+            notifications: true,
         };
         let prompts = Arc::new(Mutex::new(Vec::new()));
         let seen = prompts.clone();
@@ -581,6 +589,7 @@ mod tests {
                 }
             }),
             on_text: Arc::new(move |t| texts.lock().unwrap().push(t)),
+            on_received: Arc::new(|_, _| {}),
         };
         Rig { cfg: Arc::new(Mutex::new(cfg)), ctx, dir, prompts, texts: texts_seen }
     }

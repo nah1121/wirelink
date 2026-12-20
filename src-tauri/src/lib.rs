@@ -1,5 +1,6 @@
 pub mod commands;
 pub mod config;
+pub mod desktop;
 pub mod error;
 pub mod network;
 pub mod privilege;
@@ -18,7 +19,7 @@ use crate::security::tls::DeviceIdentity;
 use crate::transfer::manager::{TransferJob, TransferManager};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use tauri::Emitter;
+use tauri::{Emitter, Manager};
 use tokio::time::{interval, Duration};
 
 pub struct AppState {
@@ -59,9 +60,41 @@ pub fn run() {
     };
 
     tauri::Builder::default()
+        // Must come first: a second launch just brings the running one to the front.
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            crate::desktop::show_main_window(app);
+        }))
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_autostart::init(
+            tauri_plugin_autostart::MacosLauncher::LaunchAgent,
+            Some(vec!["--minimized"]),
+        ))
         .manage(state)
+        .on_window_event(|window, event| {
+            // Closing the window keeps WireLink running in the tray so files can still arrive.
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                let to_tray = window
+                    .app_handle()
+                    .state::<AppState>()
+                    .config
+                    .lock()
+                    .map(|c| c.close_to_tray)
+                    .unwrap_or(false);
+                if to_tray {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+            }
+        })
         .setup(move |app| {
+            crate::desktop::setup_tray(app.handle())?;
+            // Started by "start with Windows": stay in the tray instead of opening a window.
+            let hidden = std::env::args().any(|a| a == "--minimized");
+            if !hidden {
+                crate::desktop::show_main_window(app.handle());
+            }
+
             let handle_disc = app.handle().clone();
             let handle_srv = app.handle().clone();
             let handle_diag = app.handle().clone();
@@ -110,8 +143,27 @@ pub fn run() {
                 let on_tx = Arc::new(move |jobs: Vec<TransferJob>| {
                     let _ = handle_tx.emit("transfers-updated", jobs);
                 });
+                let cfg_notify = cfg_srv.clone();
+                let notify_enabled: Arc<dyn Fn() -> bool + Send + Sync> = {
+                    let c = cfg_notify.clone();
+                    Arc::new(move || c.lock().map(|c| c.notifications).unwrap_or(true))
+                };
+                let handle_recv = handle_srv.clone();
+                let handle_text_note = handle_srv.clone();
+                let notify_text = notify_enabled.clone();
+                let notify_prompt = notify_enabled.clone();
+                let receive_notifier = crate::desktop::ReceiveNotifier::default();
                 let on_approval = Arc::new(move |ev: ApprovalEvent| match ev {
                     ApprovalEvent::Open(req) => {
+                        // Someone is waiting for an answer: bring the window up.
+                        let what = if req.kind == "text" { "text".to_string() } else { req.label.clone() };
+                        crate::desktop::notify(
+                            &handle_srv,
+                            notify_prompt(),
+                            "Incoming transfer",
+                            &format!("{} wants to send you {what}", req.peer_name),
+                        );
+                        crate::desktop::show_main_window(&handle_srv);
                         let _ = handle_srv.emit("incoming-request", req);
                     }
                     ApprovalEvent::Closed(id) => {
@@ -125,7 +177,16 @@ pub fn run() {
                     approvals: approvals_srv,
                     on_approval,
                     on_text: Arc::new(move |t| {
+                        crate::desktop::notify(
+                            &handle_text_note,
+                            notify_text(),
+                            "Text received",
+                            &format!("From {}", t.peer_name),
+                        );
                         let _ = handle_text.emit("text-received", t);
+                    }),
+                    on_received: Arc::new(move |peer: &str, file: &str| {
+                        receive_notifier.file_received(&handle_recv, notify_enabled.clone(), peer, file);
                     }),
                 };
                 if let Err(e) = run_server(cfg_srv, id_srv, ctx).await {

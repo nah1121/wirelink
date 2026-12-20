@@ -998,6 +998,36 @@ export default function App() {
                 </label>
               </div>
               <div className="field">
+                <label className="row" style={{ cursor: "pointer", color: "var(--text)" }}>
+                  <input
+                    type="checkbox"
+                    checked={config.notifications}
+                    onChange={(e) => setConfig({ ...config, notifications: e.target.checked })}
+                  />
+                  Show desktop notifications for incoming files and text
+                </label>
+              </div>
+              <div className="field">
+                <label className="row" style={{ cursor: "pointer", color: "var(--text)" }}>
+                  <input
+                    type="checkbox"
+                    checked={config.close_to_tray}
+                    onChange={(e) => setConfig({ ...config, close_to_tray: e.target.checked })}
+                  />
+                  Closing the window keeps WireLink running in the tray (so files can still arrive)
+                </label>
+              </div>
+              <div className="field">
+                <label className="row" style={{ cursor: "pointer", color: "var(--text)" }}>
+                  <input
+                    type="checkbox"
+                    checked={config.start_with_windows}
+                    onChange={(e) => setConfig({ ...config, start_with_windows: e.target.checked })}
+                  />
+                  Start WireLink with Windows (hidden in the tray)
+                </label>
+              </div>
+              <div className="field">
                 <label>If a file with the same name already exists</label>
                 <select
                   className="input"

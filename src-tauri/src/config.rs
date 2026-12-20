@@ -46,6 +46,15 @@ pub struct AppConfig {
     /// Keep a log of finished transfers.
     #[serde(default = "default_true")]
     pub history_enabled: bool,
+    /// Launch WireLink (hidden in the tray) when you sign in to Windows. Off by default.
+    #[serde(default)]
+    pub start_with_windows: bool,
+    /// Closing the window keeps WireLink running in the tray so files can still arrive.
+    #[serde(default = "default_true")]
+    pub close_to_tray: bool,
+    /// Desktop notifications for incoming files and text.
+    #[serde(default = "default_true")]
+    pub notifications: bool,
 }
 
 impl AppConfig {
@@ -104,6 +113,9 @@ impl AppConfig {
             auto_accept: false,
             duplicate_policy: DuplicatePolicy::Rename,
             history_enabled: true,
+            start_with_windows: false,
+            close_to_tray: true,
+            notifications: true,
         };
         cfg.save()?;
         Ok(cfg)
