@@ -22,6 +22,8 @@ pub enum TransferStatus {
     Completed,
     Failed,
     Cancelled,
+    /// Stopped by the user; the partial file is kept so it can continue from the same byte.
+    Paused,
     /// The other PC's user said no.
     Declined,
     /// The file already existed there and the policy is to skip duplicates.
@@ -54,6 +56,12 @@ pub struct TransferJob {
     /// Where a received file ended up (it may differ from the requested name after a rename).
     #[serde(default)]
     pub saved_path: Option<String>,
+    /// True when this PC started the transfer, so it can be paused and retried in place.
+    #[serde(default)]
+    pub can_resume: bool,
+    /// For a file another PC is sending us: that PC's job id, used to control it remotely.
+    #[serde(default)]
+    pub remote_id: Option<String>,
 }
 
 /// Finished jobs kept in the live list; the full log lives in the history file.
@@ -71,7 +79,24 @@ struct Store {
 pub struct TransferManager {
     store: Arc<Mutex<Store>>,
     cancelled: Arc<Mutex<HashSet<String>>>,
+    paused: Arc<Mutex<HashSet<String>>>,
+    /// Jobs with a live transfer task, so a retry cannot start a second writer.
+    running: Arc<Mutex<HashSet<String>>>,
     history: Option<History>,
+}
+
+/// Marks a job as having a live task; dropping it frees the job for a retry.
+pub struct RunGuard {
+    running: Arc<Mutex<HashSet<String>>>,
+    id: String,
+}
+
+impl Drop for RunGuard {
+    fn drop(&mut self) {
+        if let Ok(mut r) = self.running.lock() {
+            r.remove(&self.id);
+        }
+    }
 }
 
 impl TransferManager {
@@ -120,8 +145,8 @@ impl TransferManager {
     pub fn update_progress(&self, id: &str, bytes: u64, speed: u64, status: TransferStatus) {
         if let Ok(mut s) = self.store.lock() {
             if let Some(j) = s.jobs.get_mut(id) {
-                if j.status == TransferStatus::Cancelled {
-                    return; // a late progress tick must not undo a cancel
+                if matches!(j.status, TransferStatus::Cancelled | TransferStatus::Paused) {
+                    return; // a late progress tick must not undo a cancel or a pause
                 }
                 j.transferred_bytes = bytes;
                 j.speed_bytes_per_sec = speed;
@@ -133,7 +158,7 @@ impl TransferManager {
     pub fn set_status(&self, id: &str, status: TransferStatus) {
         if let Ok(mut s) = self.store.lock() {
             if let Some(j) = s.jobs.get_mut(id) {
-                if j.status != TransferStatus::Cancelled {
+                if !matches!(j.status, TransferStatus::Cancelled | TransferStatus::Paused) {
                     j.status = status;
                 }
             }
@@ -171,6 +196,9 @@ impl TransferManager {
     }
 
     pub fn mark_failed(&self, id: &str, err: String) {
+        if self.get(id).map(|j| j.status == TransferStatus::Paused).unwrap_or(false) {
+            return; // stopping a paused transfer is not a failure
+        }
         self.finish(id, |j| {
             if j.status != TransferStatus::Cancelled {
                 j.status = TransferStatus::Failed;
@@ -202,6 +230,120 @@ impl TransferManager {
                 j.status = TransferStatus::Cancelled;
             }
         });
+    }
+
+    /// Stop the stream but keep the partial file. Returns false if the job is already over.
+    pub fn pause(&self, id: &str) -> bool {
+        let Ok(mut s) = self.store.lock() else { return false };
+        let Some(j) = s.jobs.get_mut(id) else { return false };
+        if j.status.is_finished() || j.status == TransferStatus::Paused {
+            return false;
+        }
+        j.status = TransferStatus::Paused;
+        j.speed_bytes_per_sec = 0;
+        drop(s);
+        if let Ok(mut p) = self.paused.lock() {
+            p.insert(id.to_string());
+        }
+        true
+    }
+
+    /// True once the user paused or cancelled; transfer loops stop on this.
+    pub fn is_stopped(&self, id: &str) -> bool {
+        self.is_cancelled(id) || self.paused.lock().map(|s| s.contains(id)).unwrap_or(false)
+    }
+
+    /// Put a failed, cancelled, declined or paused job back to Queued so the same card is reused.
+    /// False if it is not in a state that can be retried or its old task has not finished stopping.
+    pub fn reset_for_retry(&self, id: &str) -> bool {
+        if self.running.lock().map(|r| r.contains(id)).unwrap_or(true) {
+            return false;
+        }
+        {
+            let Ok(mut s) = self.store.lock() else { return false };
+            let Some(j) = s.jobs.get_mut(id) else { return false };
+            if !matches!(
+                j.status,
+                TransferStatus::Failed
+                    | TransferStatus::Cancelled
+                    | TransferStatus::Declined
+                    | TransferStatus::Paused
+            ) {
+                return false;
+            }
+            j.status = TransferStatus::Queued;
+            j.error = None;
+            j.speed_bytes_per_sec = 0;
+        }
+        if let Ok(mut c) = self.cancelled.lock() {
+            c.remove(id);
+        }
+        if let Ok(mut p) = self.paused.lock() {
+            p.remove(id);
+        }
+        true
+    }
+
+    /// Claim a queued job for a task. None if it is no longer queued or already has a task.
+    pub fn try_begin(&self, id: &str) -> Option<RunGuard> {
+        let queued = self.get(id).map(|j| j.status == TransferStatus::Queued).unwrap_or(false);
+        if !queued {
+            return None;
+        }
+        let mut r = self.running.lock().ok()?;
+        if !r.insert(id.to_string()) {
+            return None;
+        }
+        Some(RunGuard { running: self.running.clone(), id: id.to_string() })
+    }
+
+    pub fn is_running(&self, id: &str) -> bool {
+        self.running.lock().map(|r| r.contains(id)).unwrap_or(false)
+    }
+
+    /// Show a (re)started incoming transfer: replaces an old card with the same id in place.
+    pub fn begin_incoming(&self, job: TransferJob) {
+        if let Ok(mut c) = self.cancelled.lock() {
+            c.remove(&job.id);
+        }
+        if let Ok(mut p) = self.paused.lock() {
+            p.remove(&job.id);
+        }
+        self.upsert(job);
+    }
+
+    pub fn force_begin(&self, id: &str) -> RunGuard {
+        if let Ok(mut r) = self.running.lock() {
+            r.insert(id.to_string());
+        }
+        RunGuard { running: self.running.clone(), id: id.to_string() }
+    }
+
+    /// Is a send or pull of this file to/from this peer already in the list and not over?
+    pub fn has_unfinished(&self, peer_name: &str, relative_path: &str, direction: TransferDirection, except: Option<&str>) -> bool {
+        let Ok(s) = self.store.lock() else { return false };
+        s.jobs.values().any(|j| {
+            j.peer_name == peer_name
+                && j.relative_path == relative_path
+                && j.direction == direction
+                && j.can_resume
+                && !j.status.is_finished()
+                && Some(j.id.as_str()) != except
+        })
+    }
+
+    /// A pulled job being resumed: fill in what the peer reported.
+    pub fn begin_receive(&self, id: &str, file_name: String, total: u64, start: u64) {
+        if let Ok(mut s) = self.store.lock() {
+            if let Some(j) = s.jobs.get_mut(id) {
+                j.file_name = file_name;
+                j.total_bytes = total;
+                j.transferred_bytes = start;
+                j.resumed_from_byte = start;
+                j.status = TransferStatus::Transferring;
+                j.error = None;
+            }
+        }
     }
 
     pub fn is_cancelled(&self, id: &str) -> bool {
@@ -247,6 +389,8 @@ mod tests {
             error: None,
             resumed_from_byte: 0,
             saved_path: None,
+            can_resume: true,
+            remote_id: None,
         }
     }
 
@@ -263,6 +407,39 @@ mod tests {
         assert_eq!(list[0].id, "active");
         assert_eq!(list.len(), KEEP_FINISHED + 1);
         assert!(!list.iter().any(|j| j.id == "j0000"), "oldest finished job is dropped");
+    }
+
+    #[test]
+    fn pause_then_retry_reuses_the_same_job() {
+        let m = TransferManager::new();
+        let mut j = job("x");
+        j.status = TransferStatus::Queued;
+        m.upsert(j);
+        let guard = m.try_begin("x").expect("queued job can start");
+        assert!(m.try_begin("x").is_none(), "a second task cannot claim the same job");
+        m.set_status("x", TransferStatus::Transferring);
+        assert!(m.pause("x"));
+        m.update_progress("x", 3, 100, TransferStatus::Transferring);
+        m.mark_failed("x", "connection closed".into());
+        assert_eq!(m.get("x").unwrap().status, TransferStatus::Paused);
+        assert!(!m.reset_for_retry("x"), "old task still stopping");
+        drop(guard);
+        assert!(m.reset_for_retry("x"));
+        assert!(!m.is_stopped("x"));
+        assert_eq!(m.list().len(), 1, "no new card is created");
+        assert_eq!(m.get("x").unwrap().status, TransferStatus::Queued);
+    }
+
+    #[test]
+    fn cancelled_job_can_be_retried_in_place() {
+        let m = TransferManager::new();
+        m.upsert(job("y"));
+        m.cancel("y");
+        assert!(m.reset_for_retry("y"));
+        assert!(!m.is_cancelled("y"));
+        assert!(!m.has_unfinished("pc", "z", TransferDirection::Send, None));
+        assert!(m.has_unfinished("pc", "y", TransferDirection::Send, None));
+        assert!(!m.has_unfinished("pc", "y", TransferDirection::Send, Some("y")));
     }
 
     #[test]

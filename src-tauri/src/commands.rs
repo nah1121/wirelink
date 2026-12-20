@@ -3,11 +3,11 @@ use crate::error::{Result, WireLinkError};
 use crate::network::diagnostics::{build_diagnostics, DiagnosticReport};
 use crate::network::discovery::PeerInfo;
 use crate::privilege::apply_cable_optimizations;
-use crate::protocol::client::{browse_remote, mkdir_remote, new_send_job, pull_file, push_file, send_text_remote};
-use crate::protocol::frames::{BatchInfo, RemoteEntry};
+use crate::protocol::client::{browse_remote, mkdir_remote, new_send_job, pull_file, push_file, send_control, send_text_remote};
+use crate::protocol::frames::{BatchInfo, ControlAction, ControlTarget, RemoteEntry};
 use crate::transfer::history::HistoryEntry;
 use crate::security::pairing;
-use crate::transfer::manager::{TransferJob, TransferManager};
+use crate::transfer::manager::{TransferDirection, TransferJob, TransferManager, TransferStatus};
 use crate::AppState;
 use serde::Serialize;
 use std::path::PathBuf;
@@ -222,6 +222,12 @@ fn enqueue_send(
     let mut total_bytes = 0u64;
     for (path, subdir) in &items {
         let job = new_send_job(&peer.device_name, path, subdir)?;
+        if state.transfers.has_unfinished(&peer.device_name, &job.relative_path, TransferDirection::Send, None) {
+            return Err(WireLinkError::Protocol(format!(
+                "{} is already in the transfer list. Resume or cancel it first.",
+                job.file_name
+            )));
+        }
         total_bytes += job.total_bytes;
         state.transfers.upsert(job.clone());
         if let Ok(mut t) = state.send_tasks.lock() {
@@ -259,9 +265,11 @@ async fn run_send_queue(
 ) {
     let mut declined = false;
     for (job_id, path) in queue {
-        if transfers.is_cancelled(&job_id) {
-            continue; // cancelled while still queued
+        if transfers.is_stopped(&job_id) {
+            continue; // cancelled or paused while still queued
         }
+        // Claims the job; skipped if a retry already took it over.
+        let Some(_run) = transfers.try_begin(&job_id) else { continue };
         if declined {
             transfers.mark_declined(&job_id, format!("{} declined the transfer", peer.device_name));
             on_tx(transfers.list());
@@ -319,33 +327,154 @@ pub async fn send_folder(
     send_paths(app, state, peer_id, vec![folder_path], remote_subdir).await
 }
 
-/// Run a failed, declined or cancelled send again as a fresh one-file request.
+fn peer_by_name(state: &AppState, name: &str) -> Result<PeerInfo> {
+    let map = state.peers.lock().map_err(|_| WireLinkError::Protocol("Lock error".into()))?;
+    map.values()
+        .find(|p| p.device_name == name)
+        .cloned()
+        .ok_or_else(|| WireLinkError::PeerNotFound(name.to_string()))
+}
+
+/// Which job id the other PC knows this transfer by, and which end it is.
+fn remote_handle(job: &TransferJob) -> Option<(String, ControlTarget)> {
+    match (&job.remote_id, job.direction) {
+        (Some(rid), _) => Some((rid.clone(), ControlTarget::Sender)),
+        (None, TransferDirection::Send) => Some((job.id.clone(), ControlTarget::Receiver)),
+        _ => None,
+    }
+}
+
+/// Best effort: tell the other PC, but never let an unreachable peer block the local action.
+async fn tell_peer(state: &AppState, job: &TransferJob, action: ControlAction) -> Result<()> {
+    let Some((rid, target)) = remote_handle(job) else { return Ok(()) };
+    let peer = peer_by_name(state, &job.peer_name)?;
+    match tokio::time::timeout(
+        std::time::Duration::from_millis(1500),
+        send_control(&peer, &rid, target, action),
+    )
+    .await
+    {
+        Ok(r) => r,
+        Err(_) => Err(WireLinkError::Protocol("The other PC did not answer".into())),
+    }
+}
+
+/// Continue a paused, failed, declined or cancelled transfer on the same card.
+pub async fn restart_job(app: &AppHandle, state: &AppState, transfer_id: String) -> Result<()> {
+    let job = state
+        .transfers
+        .get(&transfer_id)
+        .ok_or_else(|| WireLinkError::Protocol("That transfer is no longer in the list".into()))?;
+    if !job.can_resume {
+        return Err(WireLinkError::Protocol("This transfer cannot be restarted from here".into()));
+    }
+    let on_tx = emitter(app);
+
+    // A file the other PC is sending us: ask the sender to start it again; it reuses this card.
+    if let Some(rid) = &job.remote_id {
+        let peer = peer_by_name(state, &job.peer_name)?;
+        send_control(&peer, rid, ControlTarget::Sender, ControlAction::Resume).await?;
+        state.transfers.reset_for_retry(&transfer_id);
+        on_tx(state.transfers.list());
+        return Ok(());
+    }
+
+    let peer = peer_by_name(state, &job.peer_name)?;
+    if state
+        .transfers
+        .has_unfinished(&job.peer_name, &job.relative_path, job.direction, Some(&job.id))
+    {
+        return Err(WireLinkError::Protocol("This file is already being transferred".into()));
+    }
+    // The old task may still be closing its connection; give it a moment.
+    let mut reset = false;
+    for _ in 0..15 {
+        if state.transfers.reset_for_retry(&transfer_id) {
+            reset = true;
+            break;
+        }
+        let done = state
+            .transfers
+            .get(&transfer_id)
+            .map(|j| j.status == TransferStatus::Completed)
+            .unwrap_or(true);
+        if done {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    if !reset {
+        return Err(WireLinkError::Protocol("This transfer cannot be restarted right now".into()));
+    }
+    on_tx(state.transfers.list());
+    let transfers = state.transfers.clone();
+
+    match job.direction {
+        TransferDirection::Send => {
+            let task = state
+                .send_tasks
+                .lock()
+                .map_err(|_| WireLinkError::Protocol("Lock error".into()))?
+                .get(&transfer_id)
+                .cloned()
+                .ok_or_else(|| WireLinkError::Protocol("Only sends can be retried".into()))?;
+            let batch = BatchInfo {
+                id: uuid::Uuid::new_v4().to_string(),
+                label: job.file_name.clone(),
+                file_count: 1,
+                total_bytes: job.total_bytes,
+            };
+            let queue = vec![(transfer_id.clone(), task.local_path.clone())];
+            tauri::async_runtime::spawn(async move {
+                run_send_queue(peer, queue, batch, transfers, on_tx).await;
+            });
+        }
+        TransferDirection::Receive => {
+            let (download_dir, policy) = {
+                let cfg = state.config.lock().map_err(|_| WireLinkError::Protocol("Lock error".into()))?;
+                (PathBuf::from(&cfg.download_dir), cfg.duplicate_policy)
+            };
+            let relative_path = job.relative_path.clone();
+            tauri::async_runtime::spawn(async move {
+                let Some(_run) = transfers.try_begin(&transfer_id) else { return };
+                let _ = pull_file(
+                    peer,
+                    &relative_path,
+                    &download_dir,
+                    policy,
+                    transfers.clone(),
+                    on_tx,
+                    Some(transfer_id.clone()),
+                )
+                .await;
+            });
+        }
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn retry_transfer(
     app: AppHandle,
     state: State<'_, AppState>,
     transfer_id: String,
 ) -> Result<()> {
-    let task = state
-        .send_tasks
-        .lock()
-        .map_err(|_| WireLinkError::Protocol("Lock error".into()))?
+    restart_job(&app, &state, transfer_id).await
+}
+
+/// Stop a transfer but keep the partial file, on both PCs. Retry/Resume continues the same card.
+#[tauri::command]
+pub async fn pause_transfer(app: AppHandle, state: State<'_, AppState>, transfer_id: String) -> Result<()> {
+    let job = state
+        .transfers
         .get(&transfer_id)
-        .cloned()
-        .ok_or_else(|| WireLinkError::Protocol("Only sends can be retried".into()))?;
-    let peer = find_peer(&state, &task.peer_id)?;
-    enqueue_send(
-        &app,
-        &state,
-        peer,
-        task.peer_id.clone(),
-        vec![(task.local_path.clone(), task.remote_subdir.clone())],
-        task.local_path
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_else(|| "file".into()),
-    )
-    .map(|_| ())
+        .filter(|j| j.can_resume)
+        .ok_or_else(|| WireLinkError::Protocol("This transfer cannot be paused".into()))?;
+    // Tell the other PC first so it records a pause rather than a dropped connection.
+    let _ = tell_peer(&state, &job, ControlAction::Pause).await;
+    state.transfers.pause(&transfer_id);
+    emitter(&app)(state.transfers.list());
+    Ok(())
 }
 
 #[tauri::command]
@@ -360,7 +489,7 @@ pub async fn pull_remote_file(
         let cfg = state.config.lock().map_err(|_| WireLinkError::Protocol("Lock error".into()))?;
         (PathBuf::from(&cfg.download_dir), cfg.duplicate_policy)
     };
-    pull_file(peer, &relative_path, &download_dir, policy, state.transfers.clone(), emitter(&app)).await
+    pull_file(peer, &relative_path, &download_dir, policy, state.transfers.clone(), emitter(&app), None).await
 }
 
 /// Recursively pull a remote folder (including empty directories) from the peer's shared folder.
@@ -394,6 +523,7 @@ pub async fn pull_remote_folder(
                     policy,
                     state.transfers.clone(),
                     emitter(&app),
+                    None,
                 )
                 .await?;
                 jobs.push(job);
@@ -443,8 +573,12 @@ pub fn clear_history(state: State<'_, AppState>) -> Result<()> {
 }
 
 #[tauri::command]
-pub fn cancel_transfer(state: State<'_, AppState>, transfer_id: String) -> Result<()> {
+pub async fn cancel_transfer(app: AppHandle, state: State<'_, AppState>, transfer_id: String) -> Result<()> {
+    if let Some(job) = state.transfers.get(&transfer_id).filter(|j| j.can_resume) {
+        let _ = tell_peer(&state, &job, ControlAction::Cancel).await;
+    }
     state.transfers.cancel(&transfer_id);
+    emitter(&app)(state.transfers.list());
     Ok(())
 }
 

@@ -1,4 +1,4 @@
-export type ThemeChoice = "system" | "dark" | "light" | "oled";
+export type ThemeChoice = "system" | "light" | "dark";
 export type AccentChoice = "sky" | "green" | "violet" | "orange";
 
 const THEME_KEY = "wirelink.theme";
@@ -6,7 +6,8 @@ const ACCENT_KEY = "wirelink.accent";
 
 export function loadTheme(): ThemeChoice {
   const v = localStorage.getItem(THEME_KEY);
-  return v === "dark" || v === "light" || v === "oled" ? v : "system";
+  if (v === "oled") return "dark"; // the old black theme is now the one dark theme
+  return v === "dark" || v === "light" ? v : "system";
 }
 
 export function loadAccent(): AccentChoice {

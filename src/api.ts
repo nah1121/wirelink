@@ -35,6 +35,7 @@ export const api = {
   sendPaths: (peerId: string, paths: string[], remoteSubdir?: string) =>
     invoke<TransferJob[]>("send_paths", { peerId, paths, remoteSubdir: remoteSubdir ?? "" }),
   retryTransfer: (transferId: string) => invoke<void>("retry_transfer", { transferId }),
+  pauseTransfer: (transferId: string) => invoke<void>("pause_transfer", { transferId }),
   sendFolder: (peerId: string, folderPath: string, remoteSubdir?: string) =>
     invoke<TransferJob[]>("send_folder", {
       peerId,

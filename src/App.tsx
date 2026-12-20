@@ -11,8 +11,13 @@ import {
   FolderUp,
   HardDrive,
   History as HistoryIcon,
+  Monitor,
+  Moon,
+  Pause,
+  Play,
   RefreshCw,
   Send,
+  Sun,
   Settings,
   ShieldCheck,
   Upload,
@@ -51,10 +56,12 @@ const STATUS_LABEL: Record<string, string> = {
   completed: "Done",
   failed: "Failed",
   cancelled: "Cancelled",
+  paused: "Paused",
   declined: "Declined",
   skipped: "Skipped",
 };
-const CANCELLABLE = new Set(["queued", "awaiting_approval", "hashing", "transferring"]);
+const CANCELLABLE = new Set(["queued", "awaiting_approval", "hashing", "transferring", "paused"]);
+const PAUSABLE = new Set(["queued", "awaiting_approval", "hashing", "transferring"]);
 
 function formatWhen(epoch: number): string {
   return new Date(epoch * 1000).toLocaleString();
@@ -409,7 +416,9 @@ export default function App() {
       }
       setTab("transfer");
     } catch (e) {
-      setStatusMessage(`Download failed: ${String(e)}`);
+      setStatusMessage(
+        String(e).includes("Cancelled") ? "Download stopped." : `Download failed: ${String(e)}`,
+      );
     }
   }
 
@@ -473,6 +482,29 @@ export default function App() {
               {diag.is_elevated ? "Elevated (Dev/Pro)" : "Unelevated (Commercial)"}
             </span>
           )}
+          <div className="theme-switch" role="group" aria-label="Theme">
+            {(
+              [
+                ["system", "Match system", Monitor],
+                ["light", "Light", Sun],
+                ["dark", "Dark", Moon],
+              ] as const
+            ).map(([value, label, Icon]) => (
+              <button
+                key={value}
+                className={theme === value ? "active" : ""}
+                title={label}
+                aria-label={label}
+                aria-pressed={theme === value}
+                onClick={() => {
+                  setTheme(value);
+                  saveAndApply(value, accent);
+                }}
+              >
+                <Icon size={14} />
+              </button>
+            ))}
+          </div>
           <button className="btn" onClick={() => void refreshAll()}>
             <RefreshCw size={14} />
           </button>
@@ -731,6 +763,8 @@ export default function App() {
                         ? "progress-fill done"
                         : job.status === "failed" || job.status === "cancelled"
                         ? "progress-fill fail"
+                        : job.status === "paused"
+                        ? "progress-fill paused"
                         : "progress-fill";
                     return (
                       <div key={job.id} className="transfer-row">
@@ -748,8 +782,20 @@ export default function App() {
                               </span>
                             )}
                             <span className="badge neutral">{STATUS_LABEL[job.status] ?? job.status}</span>
-                            {job.direction === "send" &&
-                              ["failed", "cancelled", "declined"].includes(job.status) && (
+                            {job.can_resume && PAUSABLE.has(job.status) && (
+                              <button
+                                className="btn"
+                                style={{ padding: "2px 8px" }}
+                                title="Stop for now; the partial file is kept"
+                                onClick={() =>
+                                  void api.pauseTransfer(job.id).catch((e) => setStatusMessage(String(e)))
+                                }
+                              >
+                                <Pause size={12} /> Pause
+                              </button>
+                            )}
+                            {job.can_resume &&
+                              ["paused", "failed", "cancelled", "declined"].includes(job.status) && (
                                 <button
                                   className="btn"
                                   style={{ padding: "2px 8px" }}
@@ -757,7 +803,13 @@ export default function App() {
                                     void api.retryTransfer(job.id).catch((e) => setStatusMessage(String(e)))
                                   }
                                 >
-                                  Retry
+                                  {job.status === "paused" ? (
+                                    <>
+                                      <Play size={12} /> Resume
+                                    </>
+                                  ) : (
+                                    "Retry"
+                                  )}
                                 </button>
                               )}
                             {CANCELLABLE.has(job.status) && (
@@ -1049,20 +1101,6 @@ export default function App() {
               <div className="field">
                 <label>Appearance</label>
                 <div className="row">
-                  <select
-                    className="input"
-                    value={theme}
-                    onChange={(e) => {
-                      const t = e.target.value as ThemeChoice;
-                      setTheme(t);
-                      saveAndApply(t, accent);
-                    }}
-                  >
-                    <option value="system">Match Windows (light or dark)</option>
-                    <option value="dark">Dark</option>
-                    <option value="light">Light</option>
-                    <option value="oled">Black (OLED)</option>
-                  </select>
                   <select
                     className="input"
                     value={accent}

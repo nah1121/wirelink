@@ -63,6 +63,7 @@ export type TransferStatus =
   | "completed"
   | "failed"
   | "cancelled"
+  | "paused"
   | "declined"
   | "skipped";
 
@@ -80,6 +81,7 @@ export interface TransferJob {
   error?: string | null;
   resumed_from_byte: number;
   saved_path?: string | null;
+  can_resume?: boolean;
 }
 
 export interface IncomingRequest {

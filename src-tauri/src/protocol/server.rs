@@ -2,7 +2,8 @@ use crate::config::AppConfig;
 use crate::error::{Result, WireLinkError};
 use crate::network::interface::is_peer_on_cable;
 use crate::protocol::frames::{
-    read_json_frame, write_json_frame, RemoteEntry, RequestFrame, ResponseFrame, MAX_TEXT_BYTES,
+    read_json_frame, write_json_frame, ControlAction, ControlTarget, RemoteEntry, RequestFrame,
+    ResponseFrame, MAX_TEXT_BYTES,
 };
 use crate::security::path_guard::resolve_safe_path;
 use crate::security::tls::DeviceIdentity;
@@ -58,6 +59,8 @@ pub struct ServerContext {
     pub on_text: Arc<dyn Fn(ReceivedText) + Send + Sync>,
     /// Called with (sender name, file name) after each file was saved.
     pub on_received: Arc<dyn Fn(&str, &str) + Send + Sync>,
+    /// The other PC asked to resume one of our send jobs (given by job id).
+    pub on_resume: Arc<dyn Fn(String) + Send + Sync>,
 }
 
 /// A text message that arrived and was accepted.
@@ -183,6 +186,7 @@ where
         on_approval,
         on_text,
         on_received,
+        on_resume,
         ..
     } = ctx;
     let (device_id, device_name, shared_dir, download_dir, auto_accept, policy) = {
@@ -238,10 +242,36 @@ where
                 }
             }
         }
+        RequestFrame::Control { transfer_id, target, action } => {
+            // Sender: our own send job. Receiver: the incoming job we made for that sender's id.
+            let job_id = match target {
+                ControlTarget::Sender => transfer_id.clone(),
+                ControlTarget::Receiver => format!("in-{transfer_id}"),
+            };
+            let allowed = transfers
+                .get(&job_id)
+                .map(|j| j.peer_name == peer_name && j.can_resume)
+                .unwrap_or(false);
+            let reply = if !allowed {
+                ResponseFrame::Error { message: "That transfer is no longer here".into() }
+            } else {
+                match action {
+                    ControlAction::Pause => {
+                        transfers.pause(&job_id);
+                    }
+                    ControlAction::Cancel => transfers.cancel(&job_id),
+                    ControlAction::Resume => (on_resume)(job_id.clone()),
+                }
+                on_transfers(transfers.list());
+                ResponseFrame::Ok { message: "Done".into(), blake3_hex: None }
+            };
+            write_json_frame(stream, &reply).await?;
+        }
         RequestFrame::PushFileInit {
             relative_path,
             total_bytes,
             batch,
+            transfer_id,
         } => {
             let final_path = resolve_safe_path(&download_dir, &relative_path)?;
 
@@ -303,8 +333,18 @@ where
                 .and_then(|n| n.to_str())
                 .unwrap_or("file")
                 .to_string();
-            let job_id = Uuid::new_v4().to_string();
-            transfers.upsert(TransferJob {
+            let job_id = match &transfer_id {
+                Some(t) => format!("in-{t}"),
+                None => Uuid::new_v4().to_string(),
+            };
+            // A resumed transfer reuses its card; give the old connection a moment to wind down.
+            for _ in 0..10 {
+                if !transfers.is_running(&job_id) {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            }
+            transfers.begin_incoming(TransferJob {
                 id: job_id.clone(),
                 direction: TransferDirection::Receive,
                 peer_name: peer_name.clone(),
@@ -318,7 +358,10 @@ where
                 error: None,
                 resumed_from_byte: resume_offset,
                 saved_path: None,
+                can_resume: transfer_id.is_some(),
+                remote_id: transfer_id.clone(),
             });
+            let _run = transfers.force_begin(&job_id);
             on_transfers(transfers.list());
 
             write_json_frame(stream, &ResponseFrame::PushReady { resume_offset }).await?;
@@ -338,7 +381,7 @@ where
                     transfers.update_progress(&job_id, got, speed, TransferStatus::Transferring);
                     on_transfers(transfers.list());
                 },
-                || transfers.is_cancelled(&job_id),
+                || transfers.is_stopped(&job_id),
             )
             .await;
             let actual = match received {
@@ -590,6 +633,7 @@ mod tests {
             }),
             on_text: Arc::new(move |t| texts.lock().unwrap().push(t)),
             on_received: Arc::new(|_, _| {}),
+            on_resume: Arc::new(|_| {}),
         };
         Rig { cfg: Arc::new(Mutex::new(cfg)), ctx, dir, prompts, texts: texts_seen }
     }
@@ -609,7 +653,7 @@ mod tests {
     }
 
     async fn push(c: &mut tokio::io::DuplexStream, path: &str, data: &[u8], b: Option<BatchInfo>) -> ResponseFrame {
-        write_json_frame(c, &RequestFrame::PushFileInit { relative_path: path.into(), total_bytes: data.len() as u64, batch: b })
+        write_json_frame(c, &RequestFrame::PushFileInit { relative_path: path.into(), total_bytes: data.len() as u64, batch: b, transfer_id: None })
             .await
             .unwrap();
         match read_json_frame::<_, ResponseFrame>(c).await.unwrap() {
@@ -621,6 +665,70 @@ mod tests {
             }
             other => other,
         }
+    }
+
+    #[tokio::test]
+    async fn receiver_can_pause_a_sender_and_the_resume_reuses_the_same_card() {
+        use crate::protocol::frames::{ControlAction, ControlTarget};
+        let r = rig("control", true, DuplicatePolicy::Rename);
+        let data: Vec<u8> = (0..3 * 1024 * 1024u32).map(|i| (i % 251) as u8).collect();
+        let init = || RequestFrame::PushFileInit {
+            relative_path: "big.bin".into(),
+            total_bytes: data.len() as u64,
+            batch: None,
+            transfer_id: Some("t1".into()),
+        };
+
+        let (mut c, h) = connect(&r);
+        write_json_frame(&mut c, &init()).await.unwrap();
+        assert!(matches!(read_json_frame::<_, ResponseFrame>(&mut c).await.unwrap(), ResponseFrame::PushReady { .. }));
+        c.write_all(&data[..512 * 1024]).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        // The sending PC is not the one pausing: a Control message arrives on a second connection.
+        let (mut ctl, hc) = connect(&r);
+        write_json_frame(
+            &mut ctl,
+            &RequestFrame::Control { transfer_id: "t1".into(), target: ControlTarget::Receiver, action: ControlAction::Pause },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(read_json_frame::<_, ResponseFrame>(&mut ctl).await.unwrap(), ResponseFrame::Ok { .. }));
+        hc.await.unwrap().unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(5), h).await.expect("receiver stops reading");
+        let job = r.ctx.transfers.get("in-t1").unwrap();
+        assert_eq!(job.status, TransferStatus::Paused);
+
+        // Resume: same transfer id, so the same card carries on and the file completes intact.
+        let (mut c2, h2) = connect(&r);
+        write_json_frame(&mut c2, &init()).await.unwrap();
+        let offset = match read_json_frame::<_, ResponseFrame>(&mut c2).await.unwrap() {
+            ResponseFrame::PushReady { resume_offset } => resume_offset as usize,
+            other => panic!("{other:?}"),
+        };
+        c2.write_all(&data[offset..]).await.unwrap();
+        let hex = blake3::hash(&data).to_hex().to_string();
+        write_json_frame(&mut c2, &RequestFrame::PushDone { blake3_hex: hex }).await.unwrap();
+        assert!(matches!(read_json_frame::<_, ResponseFrame>(&mut c2).await.unwrap(), ResponseFrame::Ok { .. }));
+        h2.await.unwrap().unwrap();
+        assert_eq!(r.ctx.transfers.list().len(), 1, "no second card");
+        assert_eq!(r.ctx.transfers.get("in-t1").unwrap().status, TransferStatus::Completed);
+        assert_eq!(fs::read(r.dir.join("down/big.bin")).unwrap(), data);
+    }
+
+    #[tokio::test]
+    async fn control_for_an_unknown_transfer_is_refused() {
+        use crate::protocol::frames::{ControlAction, ControlTarget};
+        let r = rig("control_unknown", true, DuplicatePolicy::Rename);
+        let (mut c, h) = connect(&r);
+        write_json_frame(
+            &mut c,
+            &RequestFrame::Control { transfer_id: "nope".into(), target: ControlTarget::Sender, action: ControlAction::Cancel },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(read_json_frame::<_, ResponseFrame>(&mut c).await.unwrap(), ResponseFrame::Error { .. }));
+        h.await.unwrap().unwrap();
     }
 
     #[tokio::test]
@@ -750,7 +858,7 @@ mod tests {
     async fn a_corrupt_upload_is_rejected_and_the_partial_file_removed() {
         let r = rig("corrupt", true, DuplicatePolicy::Rename);
         let (mut c, h) = connect(&r);
-        write_json_frame(&mut c, &RequestFrame::PushFileInit { relative_path: "bad.bin".into(), total_bytes: 4, batch: batch("c", 1) })
+        write_json_frame(&mut c, &RequestFrame::PushFileInit { relative_path: "bad.bin".into(), total_bytes: 4, batch: batch("c", 1), transfer_id: None })
             .await
             .unwrap();
         assert!(matches!(read_json_frame::<_, ResponseFrame>(&mut c).await.unwrap(), ResponseFrame::PushReady { .. }));

@@ -3,7 +3,8 @@ use crate::network::discovery::PeerInfo;
 use crate::network::interface::peer_socket_addr;
 use crate::config::DuplicatePolicy;
 use crate::protocol::frames::{
-    read_json_frame, write_json_frame, BatchInfo, RemoteEntry, RequestFrame, ResponseFrame,
+    read_json_frame, write_json_frame, BatchInfo, ControlAction, ControlTarget, RemoteEntry, RequestFrame,
+    ResponseFrame,
 };
 use crate::security::path_guard::{resolve_safe_path, sanitize_component};
 use crate::security::tls::DeviceIdentity;
@@ -79,6 +80,26 @@ pub async fn send_text_remote(peer: &PeerInfo, text: &str) -> Result<()> {
     }
 }
 
+/// Tell the other PC to pause, cancel or resume a transfer. `transfer_id` is the sender's job id.
+pub async fn send_control(
+    peer: &PeerInfo,
+    transfer_id: &str,
+    target: ControlTarget,
+    action: ControlAction,
+) -> Result<()> {
+    let mut stream = connect_pinned(peer).await?;
+    write_json_frame(
+        &mut stream,
+        &RequestFrame::Control { transfer_id: transfer_id.to_string(), target, action },
+    )
+    .await?;
+    match read_json_frame::<_, ResponseFrame>(&mut stream).await? {
+        ResponseFrame::Ok { .. } => Ok(()),
+        ResponseFrame::Error { message } => Err(WireLinkError::Protocol(message)),
+        other => Err(WireLinkError::Protocol(format!("Unexpected response: {other:?}"))),
+    }
+}
+
 pub async fn mkdir_remote(peer: &PeerInfo, relative_path: &str) -> Result<()> {
     let mut stream = connect_pinned(peer).await?;
     write_json_frame(
@@ -121,6 +142,8 @@ pub fn new_send_job(peer_name: &str, local_path: &Path, remote_subdir: &str) -> 
         error: None,
         resumed_from_byte: 0,
         saved_path: None,
+        can_resume: true,
+        remote_id: None,
     })
 }
 
@@ -135,7 +158,10 @@ pub async fn push_file(
 ) -> Result<TransferJob> {
     let result = push_file_inner(&peer, local_path, job_id, &transfers, &on_transfers, batch).await;
     if let Err(e) = &result {
-        let already_final = transfers.get(job_id).map(|j| j.status.is_finished()).unwrap_or(true);
+        let already_final = transfers
+            .get(job_id)
+            .map(|j| j.status.is_finished() || j.status == TransferStatus::Paused)
+            .unwrap_or(true);
         if !already_final {
             transfers.mark_failed(job_id, e.to_string());
         }
@@ -168,6 +194,7 @@ async fn push_file_inner(
             relative_path,
             total_bytes,
             batch,
+            transfer_id: Some(job_id.clone()),
         },
     )
     .await?;
@@ -182,7 +209,7 @@ async fn push_file_inner(
             tokio::select! {
                 r = &mut fut => break r,
                 _ = tokio::time::sleep(std::time::Duration::from_millis(400)) => {
-                    if transfers.is_cancelled(&job_id) {
+                    if transfers.is_stopped(&job_id) {
                         on_transfers(transfers.list());
                         return Err(WireLinkError::Cancelled);
                     }
@@ -238,7 +265,7 @@ async fn push_file_inner(
             transfers.update_progress(&job_id, sent, speed, TransferStatus::Transferring);
             on_transfers(transfers.list());
         },
-        || transfers.is_cancelled(&job_id),
+        || transfers.is_stopped(&job_id),
     )
     .await?;
 
@@ -266,6 +293,8 @@ async fn push_file_inner(
         .unwrap_or(initial))
 }
 
+/// Download one file. With `reuse`, that existing job (a paused or failed card) is continued in
+/// place instead of a new card being created.
 pub async fn pull_file(
     peer: PeerInfo,
     remote_relative_path: &str,
@@ -273,6 +302,39 @@ pub async fn pull_file(
     policy: DuplicatePolicy,
     transfers: TransferManager,
     on_transfers: Arc<dyn Fn(Vec<TransferJob>) + Send + Sync>,
+    reuse: Option<String>,
+) -> Result<TransferJob> {
+    let result = pull_file_inner(
+        peer,
+        remote_relative_path,
+        download_dir,
+        policy,
+        &transfers,
+        &on_transfers,
+        reuse.as_deref(),
+    )
+    .await;
+    if let (Err(e), Some(id)) = (&result, reuse.as_deref()) {
+        let open = transfers
+            .get(id)
+            .map(|j| !j.status.is_finished() && j.status != TransferStatus::Paused)
+            .unwrap_or(false);
+        if open {
+            transfers.mark_failed(id, e.to_string());
+        }
+        on_transfers(transfers.list());
+    }
+    result
+}
+
+async fn pull_file_inner(
+    peer: PeerInfo,
+    remote_relative_path: &str,
+    download_dir: &Path,
+    policy: DuplicatePolicy,
+    transfers: &TransferManager,
+    on_transfers: &Arc<dyn Fn(Vec<TransferJob>) + Send + Sync>,
+    reuse: Option<&str>,
 ) -> Result<TransferJob> {
     let final_path = resolve_safe_path(download_dir, remote_relative_path)?;
     if let Some(parent) = final_path.parent() {
@@ -284,25 +346,36 @@ pub async fn pull_file(
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_default();
-        let job = TransferJob {
-            id: Uuid::new_v4().to_string(),
-            direction: TransferDirection::Receive,
-            peer_name: peer.device_name.clone(),
-            file_name: name,
-            relative_path: remote_relative_path.to_string(),
-            total_bytes: 0,
-            transferred_bytes: 0,
-            speed_bytes_per_sec: 0,
-            blake3_hex: None,
-            status: TransferStatus::Queued,
-            error: None,
-            resumed_from_byte: 0,
-            saved_path: None,
+        let skip_id = match reuse {
+            Some(id) => id.to_string(),
+            None => {
+                let job = TransferJob {
+                    id: Uuid::new_v4().to_string(),
+                    direction: TransferDirection::Receive,
+                    peer_name: peer.device_name.clone(),
+                    file_name: name,
+                    relative_path: remote_relative_path.to_string(),
+                    total_bytes: 0,
+                    transferred_bytes: 0,
+                    speed_bytes_per_sec: 0,
+                    blake3_hex: None,
+                    status: TransferStatus::Queued,
+                    error: None,
+                    resumed_from_byte: 0,
+                    saved_path: None,
+                    can_resume: true,
+                    remote_id: None,
+                };
+                let id = job.id.clone();
+                transfers.upsert(job);
+                id
+            }
         };
-        transfers.upsert(job.clone());
-        transfers.mark_skipped(&job.id, "Already exists here; skipped".into());
+        transfers.mark_skipped(&skip_id, "Already exists here; skipped".into());
         on_transfers(transfers.list());
-        return Ok(transfers.list().into_iter().find(|j| j.id == job.id).unwrap_or(job));
+        return transfers
+            .get(&skip_id)
+            .ok_or_else(|| WireLinkError::Protocol("Transfer job vanished".into()));
     }
     let offset = if part_path.exists() {
         fs::metadata(&part_path)?.len()
@@ -333,23 +406,38 @@ pub async fn pull_file(
 
     check_free_space(download_dir, total_bytes.saturating_sub(start_offset))?;
 
-    let job_id = Uuid::new_v4().to_string();
-    let initial = TransferJob {
-        id: job_id.clone(),
-        direction: TransferDirection::Receive,
-        peer_name: peer.device_name.clone(),
-        file_name,
-        relative_path: remote_relative_path.to_string(),
-        total_bytes,
-        transferred_bytes: start_offset,
-        speed_bytes_per_sec: 0,
-        blake3_hex: None,
-        status: TransferStatus::Transferring,
-        error: None,
-        resumed_from_byte: start_offset,
-        saved_path: None,
+    let (job_id, initial, _run) = match reuse {
+        Some(id) => {
+            transfers.begin_receive(id, file_name, total_bytes, start_offset);
+            let job = transfers
+                .get(id)
+                .ok_or_else(|| WireLinkError::Protocol("Transfer job vanished".into()))?;
+            (id.to_string(), job, None)
+        }
+        None => {
+            let id = Uuid::new_v4().to_string();
+            let job = TransferJob {
+                id: id.clone(),
+                direction: TransferDirection::Receive,
+                peer_name: peer.device_name.clone(),
+                file_name,
+                relative_path: remote_relative_path.to_string(),
+                total_bytes,
+                transferred_bytes: start_offset,
+                speed_bytes_per_sec: 0,
+                blake3_hex: None,
+                status: TransferStatus::Transferring,
+                error: None,
+                resumed_from_byte: start_offset,
+                saved_path: None,
+                can_resume: true,
+                remote_id: None,
+            };
+            transfers.upsert(job.clone());
+            let guard = transfers.force_begin(&id);
+            (id, job, Some(guard))
+        }
     };
-    transfers.upsert(initial.clone());
     on_transfers(transfers.list());
 
     // Hash the part we already have (resume only); everything else is hashed as it arrives.
@@ -374,7 +462,7 @@ pub async fn pull_file(
             transfers.update_progress(&job_id, got, speed, TransferStatus::Transferring);
             on_transfers(transfers.list());
         },
-        || transfers.is_cancelled(&job_id),
+        || transfers.is_stopped(&job_id),
     )
     .await;
     let actual = match received {
