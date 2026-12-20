@@ -14,7 +14,43 @@
   --red: #f85149;
   --red-dim: rgba(248, 81, 73, 0.15);
   --radius: 10px;
+  --on-accent: #0b1220;
+  color-scheme: dark;
 }
+
+/* Themes: set on <html data-theme="..."> by theme.ts. Dark is the default above. */
+html[data-theme="light"] {
+  --bg: #f6f8fa;
+  --surface: #ffffff;
+  --surface-alt: #eef1f5;
+  --border: #d0d7de;
+  --text: #1f2328;
+  --muted: #59636e;
+  --green: #1a7f37;
+  --green-dim: rgba(26, 127, 55, 0.12);
+  --amber: #9a6700;
+  --amber-dim: rgba(154, 103, 0, 0.12);
+  --red: #cf222e;
+  --red-dim: rgba(207, 34, 46, 0.1);
+  color-scheme: light;
+}
+
+/* Pure-black background for OLED screens. */
+html[data-theme="oled"] {
+  --bg: #000000;
+  --surface: #0a0a0a;
+  --surface-alt: #141414;
+  --border: #262626;
+}
+
+/* Accent colors (light theme uses deeper shades so text stays readable). */
+html[data-accent="green"] { --accent: #3fb950; --accent-dim: rgba(63, 185, 80, 0.14); }
+html[data-accent="violet"] { --accent: #a78bfa; --accent-dim: rgba(167, 139, 250, 0.16); }
+html[data-accent="orange"] { --accent: #fb923c; --accent-dim: rgba(251, 146, 60, 0.16); }
+html[data-theme="light"] { --accent: #0969da; --accent-dim: rgba(9, 105, 218, 0.1); --on-accent: #ffffff; }
+html[data-theme="light"][data-accent="green"] { --accent: #1a7f37; --accent-dim: rgba(26, 127, 55, 0.12); }
+html[data-theme="light"][data-accent="violet"] { --accent: #6639ba; --accent-dim: rgba(102, 57, 186, 0.12); }
+html[data-theme="light"][data-accent="orange"] { --accent: #bc4c00; --accent-dim: rgba(188, 76, 0, 0.12); }
 
 * {
   box-sizing: border-box;
@@ -93,7 +129,7 @@ body {
 .badge.neutral {
   background: var(--accent-dim);
   color: var(--accent);
-  border-color: rgba(56, 189, 248, 0.3);
+  border-color: var(--accent);
 }
 
 .workspace {
@@ -169,7 +205,7 @@ body {
 
 .peer-card.selected {
   border-color: var(--accent);
-  background: rgba(56, 189, 248, 0.06);
+  background: var(--accent-dim);
 }
 
 .peer-header {
@@ -234,7 +270,7 @@ body {
 
 .btn.primary {
   background: var(--accent);
-  color: #0b1220;
+  color: var(--on-accent);
   border-color: var(--accent);
   font-weight: 600;
 }
@@ -413,5 +449,5 @@ body {
 
 .dropzone.dragging {
   border-color: var(--accent);
-  background: rgba(34, 211, 238, 0.08);
+  background: var(--accent-dim);
 }
