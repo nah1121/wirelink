@@ -1,8 +1,8 @@
 :root {
-  --bg: #0d1117;
-  --surface: #161b22;
-  --surface-alt: #1f2630;
-  --border: #30363d;
+  --bg: #000000;
+  --surface: #0a0a0a;
+  --surface-alt: #141414;
+  --border: #262626;
   --text: #e6edf3;
   --muted: #8b949e;
   --accent: #38bdf8;
@@ -18,7 +18,7 @@
   color-scheme: dark;
 }
 
-/* Themes: set on <html data-theme="..."> by theme.ts. Dark is the default above. */
+/* Themes: set on <html data-theme="..."> by theme.ts. Dark (pure black, good for OLED) is the default above. */
 html[data-theme="light"] {
   --bg: #f6f8fa;
   --surface: #ffffff;
@@ -33,14 +33,6 @@ html[data-theme="light"] {
   --red: #cf222e;
   --red-dim: rgba(207, 34, 46, 0.1);
   color-scheme: light;
-}
-
-/* Pure-black background for OLED screens. */
-html[data-theme="oled"] {
-  --bg: #000000;
-  --surface: #0a0a0a;
-  --surface-alt: #141414;
-  --border: #262626;
 }
 
 /* Accent colors (light theme uses deeper shades so text stays readable). */
@@ -538,3 +530,28 @@ body {
   opacity: 0;
   pointer-events: none;
 }
+
+/* Theme switch in the top bar: system, light, dark. */
+.theme-switch {
+  display: inline-flex;
+  padding: 2px;
+  gap: 2px;
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+.theme-switch button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 24px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+}
+.theme-switch button:hover { color: var(--text); }
+.theme-switch button.active { background: var(--accent-dim); color: var(--accent); }
+.progress-fill.paused { background: var(--amber); }

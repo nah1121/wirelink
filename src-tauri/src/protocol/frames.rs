@@ -22,6 +22,22 @@ pub struct BatchInfo {
     pub total_bytes: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ControlAction {
+    Pause,
+    Cancel,
+    Resume,
+}
+
+/// Which end of the transfer a control message is aimed at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ControlTarget {
+    Sender,
+    Receiver,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum RequestFrame {
@@ -38,6 +54,15 @@ pub enum RequestFrame {
         total_bytes: u64,
         #[serde(default)]
         batch: Option<BatchInfo>,
+        /// The sender's job id, so both PCs can pause, cancel and resume the same transfer.
+        #[serde(default)]
+        transfer_id: Option<String>,
+    },
+    /// Pause, cancel or resume a transfer from the other end. `transfer_id` is the sender's job id.
+    Control {
+        transfer_id: String,
+        target: ControlTarget,
+        action: ControlAction,
     },
     /// Sent after the last data byte of an upload; carries the BLAKE3 digest of the whole file.
     PushDone {

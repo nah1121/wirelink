@@ -122,7 +122,11 @@ where
         if cancelled() {
             return Err(WireLinkError::Cancelled);
         }
-        w.write_all(&chunk).await?;
+        // A stalled connection must not keep Pause and Cancel from working.
+        tokio::select! {
+            r = w.write_all(&chunk) => r?,
+            _ = wait_until(&cancelled) => return Err(WireLinkError::Cancelled),
+        }
         sent += chunk.len() as u64;
         if throttle.ready() {
             on_progress(sent);
@@ -137,6 +141,18 @@ where
     }
     on_progress(sent);
     Ok(hasher.finalize().to_hex().to_string())
+}
+
+const POLL: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Resolves once `stop()` turns true (checked a few times a second).
+async fn wait_until(stop: &impl Fn() -> bool) {
+    loop {
+        tokio::time::sleep(POLL).await;
+        if stop() {
+            return;
+        }
+    }
 }
 
 /// Receive bytes `start..total` from `r` into `part`, hashing on the way.
@@ -179,10 +195,25 @@ where
         }
         let want = (total - got).min(CHUNK_SIZE as u64) as usize;
         let mut buf = vec![0u8; want];
-        if r.read_exact(&mut buf).await.is_err() {
-            failure = Some(WireLinkError::Protocol(
-                "Connection dropped before the file finished (resumable)".into(),
-            ));
+        let mut filled = 0;
+        while filled < want {
+            match tokio::time::timeout(POLL, r.read(&mut buf[filled..])).await {
+                Ok(Ok(n)) if n > 0 => filled += n,
+                Ok(_) => {
+                    failure = Some(WireLinkError::Protocol(
+                        "Connection dropped before the file finished (resumable)".into(),
+                    ));
+                    break;
+                }
+                Err(_) => {
+                    if cancelled() {
+                        failure = Some(WireLinkError::Cancelled);
+                        break;
+                    }
+                }
+            }
+        }
+        if failure.is_some() {
             break;
         }
         got += want as u64;

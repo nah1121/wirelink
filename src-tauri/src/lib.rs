@@ -152,6 +152,7 @@ pub fn run() {
                 };
                 let handle_recv = handle_srv.clone();
                 let handle_text_note = handle_srv.clone();
+                let handle_resume = handle_srv.clone();
                 let notify_text = notify_enabled.clone();
                 let notify_prompt = notify_enabled.clone();
                 let receive_notifier = crate::desktop::ReceiveNotifier::default();
@@ -190,6 +191,15 @@ pub fn run() {
                     on_received: Arc::new(move |peer: &str, file: &str| {
                         receive_notifier.file_received(&handle_recv, notify_enabled.clone(), peer, file);
                     }),
+                    on_resume: Arc::new(move |job_id: String| {
+                        let app = handle_resume.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let state = app.state::<AppState>();
+                            if let Err(e) = commands::restart_job(&app, &state, job_id).await {
+                                log::warn!("Remote resume failed: {e}");
+                            }
+                        });
+                    }),
                 };
                 if let Err(e) = run_server(cfg_srv, id_srv, ctx).await {
                     log::error!("WireLink server stopped: {e}");
@@ -225,6 +235,7 @@ pub fn run() {
             commands::send_folder,
             commands::send_paths,
             commands::retry_transfer,
+            commands::pause_transfer,
             commands::pull_remote_file,
             commands::pull_remote_folder,
             commands::get_transfers,

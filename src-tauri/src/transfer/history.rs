@@ -147,6 +147,8 @@ mod tests {
             error: None,
             resumed_from_byte: 0,
             saved_path: None,
+            can_resume: false,
+            remote_id: None,
         }
     }
 
