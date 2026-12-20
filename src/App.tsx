@@ -8,6 +8,7 @@ import {
   FolderPlus,
   FolderUp,
   HardDrive,
+  History as HistoryIcon,
   RefreshCw,
   Send,
   Settings,
@@ -23,13 +24,34 @@ import type {
   AppConfig,
   CableKind,
   DiagnosticReport,
+  DuplicatePolicy,
+  HistoryEntry,
+  IncomingRequest,
   PairingPrompt,
   PeerInfo,
   RemoteEntry,
   TransferJob,
 } from "./types";
 
-type Tab = "transfer" | "browse" | "diagnostics" | "settings";
+type Tab = "transfer" | "browse" | "history" | "diagnostics" | "settings";
+
+const STATUS_LABEL: Record<string, string> = {
+  queued: "Queued",
+  awaiting_approval: "Waiting for the other PC to accept",
+  hashing: "Preparing",
+  transferring: "Transferring",
+  verifying: "Verifying",
+  completed: "Done",
+  failed: "Failed",
+  cancelled: "Cancelled",
+  declined: "Declined",
+  skipped: "Skipped",
+};
+const CANCELLABLE = new Set(["queued", "awaiting_approval", "hashing", "transferring"]);
+
+function formatWhen(epoch: number): string {
+  return new Date(epoch * 1000).toLocaleString();
+}
 
 function formatBytes(bytes: number): string {
   if (bytes === 0) return "0 B";
@@ -112,6 +134,8 @@ export default function App() {
   const [newDirName, setNewDirName] = useState<string>("");
   const [statusMessage, setStatusMessage] = useState<string>("");
   const [pairingPrompt, setPairingPrompt] = useState<PairingPrompt | null>(null);
+  const [incoming, setIncoming] = useState<IncomingRequest[]>([]);
+  const [history, setHistory] = useState<HistoryEntry[]>([]);
 
   const selectedPeer = peers.find((p) => p.device_id === selectedPeerId) ?? peers[0] ?? null;
 
@@ -124,6 +148,12 @@ export default function App() {
       setSelectedPeerId((prev) => prev || list[0]?.device_id || "");
     }).then((fn) => unsubs.push(fn));
     void api.onTransfersUpdated(setTransfers).then((fn) => unsubs.push(fn));
+    void api
+      .onIncomingRequest((r) => setIncoming((q) => (q.some((x) => x.request_id === r.request_id) ? q : [...q, r])))
+      .then((fn) => unsubs.push(fn));
+    void api
+      .onIncomingClosed((id) => setIncoming((q) => q.filter((x) => x.request_id !== id)))
+      .then((fn) => unsubs.push(fn));
 
     return () => {
       unsubs.forEach((fn) => fn());
@@ -135,6 +165,35 @@ export default function App() {
       void loadRemoteDir(selectedPeer.device_id, remotePath);
     }
   }, [tab, selectedPeer?.device_id, selectedPeer?.trusted, remotePath]);
+
+  // History is read from disk when the tab opens and whenever a transfer finishes.
+  const finishedCount = transfers.filter((t) =>
+    ["completed", "failed", "cancelled", "declined", "skipped"].includes(t.status),
+  ).length;
+  useEffect(() => {
+    if (tab === "history") void api.getHistory().then(setHistory).catch(() => undefined);
+  }, [tab, finishedCount]);
+
+  async function answerIncoming(req: IncomingRequest, accept: boolean) {
+    setIncoming((q) => q.filter((x) => x.request_id !== req.request_id));
+    try {
+      await api.respondIncoming(req.request_id, accept);
+    } catch (e) {
+      setStatusMessage(String(e));
+    }
+  }
+
+  // Enter accepts and Esc declines the prompt that is on screen.
+  const currentPrompt = incoming[0] ?? null;
+  useEffect(() => {
+    if (!currentPrompt) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Enter") void answerIncoming(currentPrompt, true);
+      if (e.key === "Escape") void answerIncoming(currentPrompt, false);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [currentPrompt?.request_id]);
 
   async function refreshAll() {
     try {
@@ -316,6 +375,12 @@ export default function App() {
               <HardDrive size={16} /> Browse Remote PC
             </button>
             <button
+              className={`nav-btn ${tab === "history" ? "active" : ""}`}
+              onClick={() => setTab("history")}
+            >
+              <HistoryIcon size={16} /> History
+            </button>
+            <button
               className={`nav-btn ${tab === "diagnostics" ? "active" : ""}`}
               onClick={() => setTab("diagnostics")}
             >
@@ -482,8 +547,8 @@ export default function App() {
                                 {formatBytes(job.speed_bytes_per_sec)}/s
                               </span>
                             )}
-                            <span className="badge neutral">{job.status}</span>
-                            {job.status === "transferring" && (
+                            <span className="badge neutral">{STATUS_LABEL[job.status] ?? job.status}</span>
+                            {CANCELLABLE.has(job.status) && (
                               <button
                                 className="btn danger"
                                 style={{ padding: "2px 8px" }}
@@ -499,6 +564,9 @@ export default function App() {
                         </div>
                         {job.blake3_hex && (
                           <div className="mono muted">BLAKE3: {job.blake3_hex.slice(0, 24)}…</div>
+                        )}
+                        {job.saved_path && job.direction === "receive" && job.status === "completed" && (
+                          <div className="mono muted">Saved to {job.saved_path}</div>
                         )}
                         {job.error && (
                           <div style={{ color: "var(--red)", fontSize: 12 }}>{job.error}</div>
@@ -628,6 +696,62 @@ export default function App() {
             </div>
           )}
 
+          {tab === "history" && (
+            <div className="card">
+              <div className="card-header">
+                <div className="card-title">Transfer History</div>
+                <button
+                  className="btn danger"
+                  disabled={history.length === 0}
+                  onClick={() => void api.clearHistory().then(() => setHistory([]))}
+                >
+                  Clear history
+                </button>
+              </div>
+              {config && !config.history_enabled && (
+                <p className="muted" style={{ marginBottom: 12 }}>
+                  History is turned off in Settings. New transfers are not being recorded.
+                </p>
+              )}
+              {history.length === 0 ? (
+                <div className="empty-state">No finished transfers yet.</div>
+              ) : (
+                <table className="table">
+                  <thead>
+                    <tr>
+                      <th>File</th>
+                      <th>PC</th>
+                      <th>Size</th>
+                      <th>Result</th>
+                      <th>When</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {history.map((h) => (
+                      <tr key={h.id}>
+                        <td>
+                          {h.direction === "send" ? "↑" : "↓"} {h.file_name}
+                          {h.saved_path && h.direction === "receive" && (
+                            <div className="mono muted" style={{ fontSize: 11 }}>{h.saved_path}</div>
+                          )}
+                        </td>
+                        <td>{h.peer_name}</td>
+                        <td className="mono muted">{formatBytes(h.total_bytes)}</td>
+                        <td>
+                          <span className={`badge ${h.status === "completed" ? "ok" : h.status === "skipped" ? "neutral" : "warn"}`}>
+                            {STATUS_LABEL[h.status] ?? h.status}
+                          </span>
+                          {h.error && <div style={{ color: "var(--red)", fontSize: 11 }}>{h.error}</div>}
+                        </td>
+                        <td className="muted">{formatWhen(h.finished_epoch)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
+            </div>
+          )}
+
           {tab === "diagnostics" && (
             <div className="card">
               <div className="card-header">
@@ -742,6 +866,40 @@ export default function App() {
                 <label className="row" style={{ cursor: "pointer", color: "var(--text)" }}>
                   <input
                     type="checkbox"
+                    checked={config.auto_accept}
+                    onChange={(e) => setConfig({ ...config, auto_accept: e.target.checked })}
+                  />
+                  Auto-accept files from paired PCs (otherwise you are asked each time)
+                </label>
+              </div>
+              <div className="field">
+                <label>If a file with the same name already exists</label>
+                <select
+                  className="input"
+                  value={config.duplicate_policy}
+                  onChange={(e) =>
+                    setConfig({ ...config, duplicate_policy: e.target.value as DuplicatePolicy })
+                  }
+                >
+                  <option value="rename">Keep both (add a number to the new file)</option>
+                  <option value="replace">Replace the old file</option>
+                  <option value="skip">Skip the new file</option>
+                </select>
+              </div>
+              <div className="field">
+                <label className="row" style={{ cursor: "pointer", color: "var(--text)" }}>
+                  <input
+                    type="checkbox"
+                    checked={config.history_enabled}
+                    onChange={(e) => setConfig({ ...config, history_enabled: e.target.checked })}
+                  />
+                  Keep a history of finished transfers
+                </label>
+              </div>
+              <div className="field">
+                <label className="row" style={{ cursor: "pointer", color: "var(--text)" }}>
+                  <input
+                    type="checkbox"
                     checked={config.elevated_mode}
                     onChange={(e) => setConfig({ ...config, elevated_mode: e.target.checked })}
                   />
@@ -755,6 +913,31 @@ export default function App() {
           )}
         </main>
       </div>
+
+      {currentPrompt && (
+        <div className="modal-backdrop">
+          <div className="modal">
+            <h3 style={{ marginBottom: 8 }}>Incoming files</h3>
+            <p style={{ marginBottom: 6 }}>
+              <strong>{currentPrompt.peer_name}</strong> wants to send you{" "}
+              <strong>{currentPrompt.label}</strong>
+            </p>
+            <p className="muted" style={{ marginBottom: 14 }}>
+              {currentPrompt.file_count} file{currentPrompt.file_count === 1 ? "" : "s"} ·{" "}
+              {formatBytes(currentPrompt.total_bytes)}
+              {incoming.length > 1 ? ` · ${incoming.length - 1} more waiting` : ""}
+            </p>
+            <div className="row-between">
+              <button className="btn" onClick={() => void answerIncoming(currentPrompt, false)}>
+                Decline (Esc)
+              </button>
+              <button className="btn primary" onClick={() => void answerIncoming(currentPrompt, true)}>
+                Accept (Enter)
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {pairingPrompt && (
         <div className="modal-backdrop">

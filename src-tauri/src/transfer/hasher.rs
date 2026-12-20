@@ -15,6 +15,56 @@ pub fn part_path_for(final_path: &Path) -> PathBuf {
     final_path.with_file_name(format!("{file_name}.wirelink.part"))
 }
 
+/// Where a finished file should be saved, given what already exists there.
+/// `None` means "skip": the file exists and the policy says to leave it alone.
+pub fn resolve_duplicate(final_path: &Path, policy: crate::config::DuplicatePolicy) -> Option<PathBuf> {
+    use crate::config::DuplicatePolicy::*;
+    if !final_path.exists() {
+        return Some(final_path.to_path_buf());
+    }
+    match policy {
+        Replace => Some(final_path.to_path_buf()),
+        Skip => None,
+        Rename => {
+            let stem = final_path
+                .file_stem()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| "file".into());
+            let ext = final_path
+                .extension()
+                .map(|e| format!(".{}", e.to_string_lossy()))
+                .unwrap_or_default();
+            (1..10_000)
+                .map(|n| final_path.with_file_name(format!("{stem} ({n}){ext}")))
+                .find(|p| !p.exists())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::DuplicatePolicy;
+
+    #[test]
+    fn duplicate_policies() {
+        let dir = std::env::temp_dir().join(format!("wirelink_dup_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("report.pdf");
+        assert_eq!(resolve_duplicate(&f, DuplicatePolicy::Skip), Some(f.clone()), "free name is used as is");
+        std::fs::write(&f, b"x").unwrap();
+        assert_eq!(resolve_duplicate(&f, DuplicatePolicy::Skip), None);
+        assert_eq!(resolve_duplicate(&f, DuplicatePolicy::Replace), Some(f.clone()));
+        assert_eq!(resolve_duplicate(&f, DuplicatePolicy::Rename), Some(dir.join("report (1).pdf")));
+        std::fs::write(dir.join("report (1).pdf"), b"x").unwrap();
+        assert_eq!(resolve_duplicate(&f, DuplicatePolicy::Rename), Some(dir.join("report (2).pdf")));
+        let bare = dir.join("README");
+        std::fs::write(&bare, b"x").unwrap();
+        assert_eq!(resolve_duplicate(&bare, DuplicatePolicy::Rename), Some(dir.join("README (1)")));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
 /// Verify enough free disk space exists on the target volume before writing incoming bytes.
 pub fn check_free_space(target_dir: &Path, required_bytes: u64) -> Result<()> {
     let disks = Disks::new_with_refreshed_list();

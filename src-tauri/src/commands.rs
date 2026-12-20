@@ -4,7 +4,8 @@ use crate::network::diagnostics::{build_diagnostics, DiagnosticReport};
 use crate::network::discovery::PeerInfo;
 use crate::privilege::apply_cable_optimizations;
 use crate::protocol::client::{browse_remote, mkdir_remote, pull_file, push_file};
-use crate::protocol::frames::RemoteEntry;
+use crate::protocol::frames::{BatchInfo, RemoteEntry};
+use crate::transfer::history::HistoryEntry;
 use crate::security::pairing;
 use crate::transfer::manager::{TransferJob, TransferManager};
 use crate::AppState;
@@ -47,6 +48,7 @@ pub fn save_config(state: State<'_, AppState>, config: AppConfig) -> Result<AppC
     std::fs::create_dir_all(&config.shared_dir)?;
     std::fs::create_dir_all(&config.download_dir)?;
     config.save()?;
+    state.history.set_enabled(config.history_enabled);
     let mut guard = state.config.lock().map_err(|_| WireLinkError::Protocol("Lock error".into()))?;
     *guard = config.clone();
     Ok(config)
@@ -135,6 +137,28 @@ pub async fn create_remote_dir(
     mkdir_remote(&peer, &relative_path).await
 }
 
+fn emitter(app: &AppHandle) -> Arc<dyn Fn(Vec<TransferJob>) + Send + Sync> {
+    let app = app.clone();
+    Arc::new(move |jobs: Vec<TransferJob>| {
+        let _ = app.emit("transfers-updated", jobs);
+    })
+}
+
+/// One question for the whole send: the receiver asks its user once, not once per file.
+fn make_batch(label: String, files: &[PathBuf]) -> BatchInfo {
+    let total_bytes = files
+        .iter()
+        .filter_map(|f| std::fs::metadata(f).ok())
+        .map(|m| m.len())
+        .sum();
+    BatchInfo {
+        id: uuid::Uuid::new_v4().to_string(),
+        label,
+        file_count: files.len() as u32,
+        total_bytes,
+    }
+}
+
 #[tauri::command]
 pub async fn send_files(
     app: AppHandle,
@@ -144,27 +168,32 @@ pub async fn send_files(
     remote_subdir: String,
 ) -> Result<Vec<TransferJob>> {
     let peer = find_peer(&state, &peer_id)?;
-    let transfers: TransferManager = state.transfers.clone();
+    let files: Vec<PathBuf> = file_paths.into_iter().map(PathBuf::from).collect();
+    let label = match files.as_slice() {
+        [one] => one
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "file".into()),
+        many => format!("{} files", many.len()),
+    };
+    let batch = make_batch(label, &files);
     let mut started_jobs = Vec::new();
-
-    for raw_path in file_paths {
-        let local_path = PathBuf::from(raw_path);
-        let peer_clone = peer.clone();
-        let subdir = remote_subdir.clone();
-        let tm = transfers.clone();
-        let app_handle = app.clone();
-        let emitter = Arc::new(move |jobs: Vec<TransferJob>| {
-            let _ = app_handle.emit("transfers-updated", jobs);
-        });
-
-        let job = push_file(peer_clone, &local_path, &subdir, tm, emitter).await?;
+    for local_path in files {
+        let job = push_file(
+            peer.clone(),
+            &local_path,
+            &remote_subdir,
+            state.transfers.clone(),
+            emitter(&app),
+            Some(batch.clone()),
+        )
+        .await?;
         started_jobs.push(job);
     }
-
     Ok(started_jobs)
 }
 
-/// Recursively send a local folder (preserving empty directories and relative structure).
+/// Send a local folder recursively, keeping its structure. Sending is one question on the other PC.
 #[tauri::command]
 pub async fn send_folder(
     app: AppHandle,
@@ -184,43 +213,46 @@ pub async fn send_folder(
         .unwrap_or("folder")
         .to_string();
     let base_remote = if remote_subdir.trim().is_empty() {
-        root_name
+        root_name.clone()
     } else {
         format!("{}/{}", remote_subdir.trim_end_matches('/'), root_name)
     };
-    mkdir_remote(&peer, &base_remote).await?;
 
-    let mut jobs = Vec::new();
+    // (file, destination folder on the other PC); the receiver creates folders as files arrive.
+    let mut files: Vec<(PathBuf, String)> = Vec::new();
     for entry in WalkDir::new(&root).into_iter().filter_map(|e| e.ok()) {
         let path = entry.path();
-        let rel = match path.strip_prefix(&root) {
-            Ok(r) if r.as_os_str().is_empty() => continue,
-            Ok(r) => r,
-            Err(_) => continue,
-        };
-        let rel_str = rel.to_string_lossy().replace('\\', "/");
-
-        if path.is_dir() {
-            mkdir_remote(&peer, &format!("{base_remote}/{rel_str}")).await?;
-        } else if path.is_file() {
-            let parent_rel = rel
-                .parent()
-                .map(|p| p.to_string_lossy().replace('\\', "/"))
-                .unwrap_or_default();
-            let target_dir = if parent_rel.is_empty() {
-                base_remote.clone()
-            } else {
-                format!("{base_remote}/{parent_rel}")
-            };
-            let app_handle = app.clone();
-            let emitter = Arc::new(move |list: Vec<TransferJob>| {
-                let _ = app_handle.emit("transfers-updated", list);
-            });
-            let job = push_file(peer.clone(), path, &target_dir, state.transfers.clone(), emitter).await?;
-            jobs.push(job);
+        if !path.is_file() {
+            continue;
         }
+        let Ok(rel) = path.strip_prefix(&root) else { continue };
+        let parent_rel = rel
+            .parent()
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_default();
+        let target_dir = if parent_rel.is_empty() {
+            base_remote.clone()
+        } else {
+            format!("{base_remote}/{parent_rel}")
+        };
+        files.push((path.to_path_buf(), target_dir));
     }
+    let paths: Vec<PathBuf> = files.iter().map(|(p, _)| p.clone()).collect();
+    let batch = make_batch(root_name, &paths);
 
+    let mut jobs = Vec::new();
+    for (path, target_dir) in files {
+        let job = push_file(
+            peer.clone(),
+            &path,
+            &target_dir,
+            state.transfers.clone(),
+            emitter(&app),
+            Some(batch.clone()),
+        )
+        .await?;
+        jobs.push(job);
+    }
     Ok(jobs)
 }
 
@@ -232,15 +264,11 @@ pub async fn pull_remote_file(
     relative_path: String,
 ) -> Result<TransferJob> {
     let peer = find_peer(&state, &peer_id)?;
-    let download_dir = {
+    let (download_dir, policy) = {
         let cfg = state.config.lock().map_err(|_| WireLinkError::Protocol("Lock error".into()))?;
-        PathBuf::from(&cfg.download_dir)
+        (PathBuf::from(&cfg.download_dir), cfg.duplicate_policy)
     };
-    let app_handle = app.clone();
-    let emitter = Arc::new(move |jobs: Vec<TransferJob>| {
-        let _ = app_handle.emit("transfers-updated", jobs);
-    });
-    pull_file(peer, &relative_path, &download_dir, state.transfers.clone(), emitter).await
+    pull_file(peer, &relative_path, &download_dir, policy, state.transfers.clone(), emitter(&app)).await
 }
 
 /// Recursively pull a remote folder (including empty directories) from the peer's shared folder.
@@ -252,9 +280,9 @@ pub async fn pull_remote_folder(
     relative_path: String,
 ) -> Result<Vec<TransferJob>> {
     let peer = find_peer(&state, &peer_id)?;
-    let download_dir = {
+    let (download_dir, policy) = {
         let cfg = state.config.lock().map_err(|_| WireLinkError::Protocol("Lock error".into()))?;
-        PathBuf::from(&cfg.download_dir)
+        (PathBuf::from(&cfg.download_dir), cfg.duplicate_policy)
     };
 
     let mut stack = vec![relative_path];
@@ -267,16 +295,13 @@ pub async fn pull_remote_folder(
             if entry.is_dir {
                 stack.push(entry.relative_path);
             } else {
-                let app_handle = app.clone();
-                let emitter = Arc::new(move |list: Vec<TransferJob>| {
-                    let _ = app_handle.emit("transfers-updated", list);
-                });
                 let job = pull_file(
                     peer.clone(),
                     &entry.relative_path,
                     &download_dir,
+                    policy,
                     state.transfers.clone(),
-                    emitter,
+                    emitter(&app),
                 )
                 .await?;
                 jobs.push(job);
@@ -299,6 +324,24 @@ pub async fn fix_adapter_ip(interface_name: String) -> Result<String> {
     })
     .await
     .map_err(|e| WireLinkError::Protocol(e.to_string()))?
+}
+
+/// The user's answer to an incoming-transfer prompt.
+#[tauri::command]
+pub fn respond_incoming(state: State<'_, AppState>, request_id: String, accept: bool) -> Result<()> {
+    state.approvals.respond(&request_id, accept);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn get_history(state: State<'_, AppState>) -> Result<Vec<HistoryEntry>> {
+    Ok(state.history.list())
+}
+
+#[tauri::command]
+pub fn clear_history(state: State<'_, AppState>) -> Result<()> {
+    state.history.clear();
+    Ok(())
 }
 
 #[tauri::command]

@@ -4,13 +4,16 @@ use crate::network::interface::is_peer_on_cable;
 use crate::protocol::frames::{read_json_frame, write_json_frame, RemoteEntry, RequestFrame, ResponseFrame};
 use crate::security::path_guard::resolve_safe_path;
 use crate::security::tls::DeviceIdentity;
-use crate::transfer::hasher::{check_free_space, part_path_for};
+use crate::network::discovery::PeerInfo;
+use crate::transfer::approvals::{ApprovalEvent, Approvals, IncomingRequest, PROMPT_TIMEOUT};
+use crate::transfer::hasher::{check_free_space, part_path_for, resolve_duplicate};
 use crate::transfer::manager::{TransferDirection, TransferJob, TransferManager, TransferStatus};
 use crate::transfer::pipeline::{hash_prefix_async, recv_file, send_file};
+use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::{Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 use tokio::net::TcpListener;
 
 /// Listen on IPv6 and IPv4 at once (dual-stack) so both zero-config `fe80::` links and
@@ -42,11 +45,20 @@ const MAX_CONNECTIONS: usize = 32;
 const HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// Everything the server needs from the rest of the app besides config and identity.
+#[derive(Clone)]
+pub struct ServerContext {
+    pub transfers: TransferManager,
+    pub on_transfers: Arc<dyn Fn(Vec<TransferJob>) + Send + Sync>,
+    pub peers: Arc<Mutex<HashMap<String, PeerInfo>>>,
+    pub approvals: Approvals,
+    pub on_approval: Arc<dyn Fn(ApprovalEvent) + Send + Sync>,
+}
+
 pub async fn run_server(
     cfg: Arc<Mutex<AppConfig>>,
     identity: DeviceIdentity,
-    transfers: TransferManager,
-    on_transfers: Arc<dyn Fn(Vec<TransferJob>) + Send + Sync>,
+    ctx: ServerContext,
 ) -> Result<()> {
     let port = cfg.lock().map(|c| c.listen_port).unwrap_or(54321);
     // Mutual TLS: only peers whose certificate fingerprint was paired on THIS PC may connect.
@@ -92,8 +104,7 @@ pub async fn run_server(
         let acceptor = acceptor.clone();
         let cfg = cfg.clone();
         let fp = identity.fingerprint_sha256.clone();
-        let transfers = transfers.clone();
-        let on_transfers = on_transfers.clone();
+        let ctx = ctx.clone();
 
         tokio::spawn(async move {
             let _permit = permit; // released when this connection ends
@@ -109,14 +120,26 @@ pub async fn run_server(
                 }
             };
 
-            if let Err(e) = handle_connection(
-                &mut tls_stream,
-                peer_addr.ip().to_canonical().to_string(),
-                fp,
-                cfg,
-                transfers,
-                on_transfers,
-            )
+            // The client certificate was already checked against the paired list; its fingerprint
+            // tells us which paired PC this is, so prompts can show a name instead of an address.
+            let peer_fp = tls_stream
+                .get_ref()
+                .1
+                .peer_certificates()
+                .and_then(|c| c.first())
+                .map(|c| crate::security::tls::sha256_hex(c.as_ref()));
+            let peer_name = peer_fp
+                .as_deref()
+                .and_then(|fp| {
+                    ctx.peers.lock().ok().and_then(|m| {
+                        m.values()
+                            .find(|p| p.fingerprint_sha256.eq_ignore_ascii_case(fp))
+                            .map(|p| p.device_name.clone())
+                    })
+                })
+                .unwrap_or_else(|| peer_addr.ip().to_canonical().to_string());
+
+            if let Err(e) = handle_connection(&mut tls_stream, peer_name, fp, cfg, ctx)
             .await
             {
                 log::warn!("Connection error from {peer_addr}: {e}");
@@ -127,11 +150,10 @@ pub async fn run_server(
 
 async fn handle_connection<S>(
     stream: &mut S,
-    peer_ip: String,
+    peer_name: String,
     my_fingerprint: String,
     cfg: Arc<Mutex<AppConfig>>,
-    transfers: TransferManager,
-    on_transfers: Arc<dyn Fn(Vec<TransferJob>) + Send + Sync>,
+    ctx: ServerContext,
 ) -> Result<()>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
@@ -140,13 +162,22 @@ where
     let req: RequestFrame = tokio::time::timeout(REQUEST_TIMEOUT, read_json_frame(stream))
         .await
         .map_err(|_| WireLinkError::Protocol("Timed out waiting for the request".into()))??;
-    let (device_id, device_name, shared_dir, download_dir) = {
+    let ServerContext {
+        transfers,
+        on_transfers,
+        approvals,
+        on_approval,
+        ..
+    } = ctx;
+    let (device_id, device_name, shared_dir, download_dir, auto_accept, policy) = {
         let c = cfg.lock().map_err(|_| WireLinkError::Protocol("Config lock poisoned".into()))?;
         (
             c.device_id.clone(),
             c.device_name.clone(),
             Path::new(&c.shared_dir).to_path_buf(),
             Path::new(&c.download_dir).to_path_buf(),
+            c.auto_accept,
+            c.duplicate_policy,
         )
     };
 
@@ -194,12 +225,49 @@ where
         RequestFrame::PushFileInit {
             relative_path,
             total_bytes,
+            batch,
         } => {
             let final_path = resolve_safe_path(&download_dir, &relative_path)?;
+
+            // Ask the user once per send (a folder or multi-file send is one question).
+            let (batch_key, label, file_count, batch_bytes) = match &batch {
+                Some(b) => (b.id.clone(), b.label.clone(), b.file_count, b.total_bytes),
+                None => (
+                    Uuid::new_v4().to_string(),
+                    final_path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_else(|| "file".into()),
+                    1,
+                    total_bytes,
+                ),
+            };
+            let request = IncomingRequest {
+                request_id: Uuid::new_v4().to_string(),
+                peer_name: peer_name.clone(),
+                kind: "files".into(),
+                label,
+                file_count,
+                total_bytes: batch_bytes,
+            };
+            let accepted = approvals
+                .decide(&batch_key, request, auto_accept, |e| on_approval(e), PROMPT_TIMEOUT)
+                .await;
+            if !accepted {
+                write_json_frame(stream, &ResponseFrame::Declined).await?;
+                return Ok(());
+            }
+
             if let Some(parent) = final_path.parent() {
                 fs::create_dir_all(parent)?;
             }
             let part_path = part_path_for(&final_path);
+
+            // Policy "skip": leave an existing file alone (but never abandon a half-finished upload).
+            if !part_path.exists() && resolve_duplicate(&final_path, policy).is_none() {
+                write_json_frame(stream, &ResponseFrame::Skipped).await?;
+                return Ok(());
+            }
 
             let resume_offset = if part_path.exists() {
                 let len = fs::metadata(&part_path)?.len();
@@ -223,7 +291,7 @@ where
             transfers.upsert(TransferJob {
                 id: job_id.clone(),
                 direction: TransferDirection::Receive,
-                peer_name: peer_ip,
+                peer_name: peer_name.clone(),
                 file_name,
                 relative_path: relative_path.clone(),
                 total_bytes,
@@ -233,6 +301,7 @@ where
                 status: TransferStatus::Transferring,
                 error: None,
                 resumed_from_byte: resume_offset,
+                saved_path: None,
             });
             on_transfers(transfers.list());
 
@@ -289,8 +358,18 @@ where
                 return Err(err);
             }
 
-            fs::rename(&part_path, &final_path)?;
-            transfers.mark_done(&job_id, actual.clone());
+            // Resolve name clashes now, at the end, so an interrupted upload still resumes under its own name.
+            let target = resolve_duplicate(&final_path, policy).unwrap_or_else(|| final_path.clone());
+            fs::rename(&part_path, &target)?;
+            let saved_name = target
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
+            transfers.mark_done_at(
+                &job_id,
+                actual.clone(),
+                Some((saved_name, target.to_string_lossy().to_string())),
+            );
             on_transfers(transfers.list());
 
             write_json_frame(
@@ -401,4 +480,185 @@ fn list_dir_safe(root: &Path, relative_path: &str) -> Result<Vec<RemoteEntry>> {
 
     entries.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
     Ok(entries)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::DuplicatePolicy;
+    use crate::protocol::frames::BatchInfo;
+    use tokio::io::AsyncWriteExt;
+
+    struct Rig {
+        cfg: Arc<Mutex<AppConfig>>,
+        ctx: ServerContext,
+        dir: std::path::PathBuf,
+        prompts: Arc<Mutex<Vec<IncomingRequest>>>,
+    }
+
+    fn rig(name: &str, auto_accept: bool, policy: DuplicatePolicy) -> Rig {
+        let dir = std::env::temp_dir().join(format!("wirelink_srv_{}_{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("shared")).unwrap();
+        fs::create_dir_all(dir.join("down")).unwrap();
+        let cfg = AppConfig {
+            device_id: "me".into(),
+            device_name: "me".into(),
+            shared_dir: dir.join("shared").to_string_lossy().to_string(),
+            download_dir: dir.join("down").to_string_lossy().to_string(),
+            listen_port: 0,
+            elevated_mode: false,
+            target_usb4_mtu: 1500,
+            require_pairing_pin: false,
+            trusted_peers: HashMap::new(),
+            auto_accept,
+            duplicate_policy: policy,
+            history_enabled: false,
+        };
+        let prompts = Arc::new(Mutex::new(Vec::new()));
+        let seen = prompts.clone();
+        let ctx = ServerContext {
+            transfers: TransferManager::new(),
+            on_transfers: Arc::new(|_| {}),
+            peers: Arc::new(Mutex::new(HashMap::new())),
+            approvals: Approvals::new(),
+            on_approval: Arc::new(move |e| {
+                if let ApprovalEvent::Open(r) = e {
+                    seen.lock().unwrap().push(r);
+                }
+            }),
+        };
+        Rig { cfg: Arc::new(Mutex::new(cfg)), ctx, dir, prompts }
+    }
+
+    fn batch(id: &str, count: u32) -> Option<BatchInfo> {
+        Some(BatchInfo { id: id.into(), label: "stuff".into(), file_count: count, total_bytes: 100 })
+    }
+
+    /// Run one connection through `handle_connection` and hand back the client end.
+    fn connect(r: &Rig) -> (tokio::io::DuplexStream, tokio::task::JoinHandle<Result<()>>) {
+        let (client, mut server) = tokio::io::duplex(256 * 1024);
+        let (cfg, ctx) = (r.cfg.clone(), r.ctx.clone());
+        let h = tokio::spawn(async move {
+            handle_connection(&mut server, "laptop".into(), "fp".into(), cfg, ctx).await
+        });
+        (client, h)
+    }
+
+    async fn push(c: &mut tokio::io::DuplexStream, path: &str, data: &[u8], b: Option<BatchInfo>) -> ResponseFrame {
+        write_json_frame(c, &RequestFrame::PushFileInit { relative_path: path.into(), total_bytes: data.len() as u64, batch: b })
+            .await
+            .unwrap();
+        match read_json_frame::<_, ResponseFrame>(c).await.unwrap() {
+            ResponseFrame::PushReady { .. } => {
+                c.write_all(data).await.unwrap();
+                let hex = blake3::hash(data).to_hex().to_string();
+                write_json_frame(c, &RequestFrame::PushDone { blake3_hex: hex }).await.unwrap();
+                read_json_frame::<_, ResponseFrame>(c).await.unwrap()
+            }
+            other => other,
+        }
+    }
+
+    #[tokio::test]
+    async fn auto_accept_saves_the_file_without_prompting() {
+        let r = rig("auto", true, DuplicatePolicy::Rename);
+        let (mut c, h) = connect(&r);
+        let reply = push(&mut c, "sub/a.txt", b"hello", batch("b", 1)).await;
+        assert!(matches!(reply, ResponseFrame::Ok { .. }), "{reply:?}");
+        h.await.unwrap().unwrap();
+        assert_eq!(fs::read(r.dir.join("down/sub/a.txt")).unwrap(), b"hello");
+        assert!(r.prompts.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn prompt_decline_stops_the_transfer_and_writes_nothing() {
+        let r = rig("decline", false, DuplicatePolicy::Rename);
+        let (mut c, h) = connect(&r);
+        let approvals = r.ctx.approvals.clone();
+        let prompts = r.prompts.clone();
+        tokio::spawn(async move {
+            loop {
+                if let Some(p) = prompts.lock().unwrap().first().cloned() {
+                    assert_eq!(p.peer_name, "laptop");
+                    assert_eq!(p.file_count, 3);
+                    approvals.respond(&p.request_id, false);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+        let reply = push(&mut c, "a.txt", b"x", batch("b2", 3)).await;
+        assert!(matches!(reply, ResponseFrame::Declined), "{reply:?}");
+        h.await.unwrap().unwrap();
+        assert!(!r.dir.join("down/a.txt").exists());
+        assert!(!r.dir.join("down/a.txt.wirelink.part").exists());
+    }
+
+    #[tokio::test]
+    async fn one_accept_covers_every_file_of_the_batch() {
+        let r = rig("batch", false, DuplicatePolicy::Rename);
+        let approvals = r.ctx.approvals.clone();
+        let prompts = r.prompts.clone();
+        tokio::spawn(async move {
+            loop {
+                if let Some(p) = prompts.lock().unwrap().first().cloned() {
+                    approvals.respond(&p.request_id, true);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+        for (i, name) in ["one.txt", "two.txt", "three.txt"].iter().enumerate() {
+            let (mut c, h) = connect(&r);
+            let reply = push(&mut c, name, b"data", batch("same", 3)).await;
+            assert!(matches!(reply, ResponseFrame::Ok { .. }), "file {i}: {reply:?}");
+            h.await.unwrap().unwrap();
+        }
+        assert_eq!(r.prompts.lock().unwrap().len(), 1, "asked exactly once");
+    }
+
+    #[tokio::test]
+    async fn duplicate_policies_rename_replace_skip() {
+        // Rename keeps both.
+        let r = rig("dup_rename", true, DuplicatePolicy::Rename);
+        fs::write(r.dir.join("down/f.txt"), b"old").unwrap();
+        let (mut c, h) = connect(&r);
+        assert!(matches!(push(&mut c, "f.txt", b"new", batch("d", 1)).await, ResponseFrame::Ok { .. }));
+        h.await.unwrap().unwrap();
+        assert_eq!(fs::read(r.dir.join("down/f.txt")).unwrap(), b"old");
+        assert_eq!(fs::read(r.dir.join("down/f (1).txt")).unwrap(), b"new");
+
+        // Replace overwrites.
+        let r = rig("dup_replace", true, DuplicatePolicy::Replace);
+        fs::write(r.dir.join("down/f.txt"), b"old").unwrap();
+        let (mut c, h) = connect(&r);
+        assert!(matches!(push(&mut c, "f.txt", b"new", batch("d", 1)).await, ResponseFrame::Ok { .. }));
+        h.await.unwrap().unwrap();
+        assert_eq!(fs::read(r.dir.join("down/f.txt")).unwrap(), b"new");
+
+        // Skip leaves the existing file alone and tells the sender.
+        let r = rig("dup_skip", true, DuplicatePolicy::Skip);
+        fs::write(r.dir.join("down/f.txt"), b"old").unwrap();
+        let (mut c, h) = connect(&r);
+        assert!(matches!(push(&mut c, "f.txt", b"new", batch("d", 1)).await, ResponseFrame::Skipped));
+        h.await.unwrap().unwrap();
+        assert_eq!(fs::read(r.dir.join("down/f.txt")).unwrap(), b"old");
+    }
+
+    #[tokio::test]
+    async fn a_corrupt_upload_is_rejected_and_the_partial_file_removed() {
+        let r = rig("corrupt", true, DuplicatePolicy::Rename);
+        let (mut c, h) = connect(&r);
+        write_json_frame(&mut c, &RequestFrame::PushFileInit { relative_path: "bad.bin".into(), total_bytes: 4, batch: batch("c", 1) })
+            .await
+            .unwrap();
+        assert!(matches!(read_json_frame::<_, ResponseFrame>(&mut c).await.unwrap(), ResponseFrame::PushReady { .. }));
+        c.write_all(b"abcd").await.unwrap();
+        write_json_frame(&mut c, &RequestFrame::PushDone { blake3_hex: "00".repeat(32) }).await.unwrap();
+        assert!(matches!(read_json_frame::<_, ResponseFrame>(&mut c).await.unwrap(), ResponseFrame::Error { .. }));
+        assert!(h.await.unwrap().is_err());
+        assert!(!r.dir.join("down/bad.bin").exists());
+        assert!(!r.dir.join("down/bad.bin.wirelink.part").exists());
+    }
 }

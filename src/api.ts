@@ -3,6 +3,8 @@ import { listen, UnlistenFn } from "@tauri-apps/api/event";
 import type {
   AppConfig,
   DiagnosticReport,
+  HistoryEntry,
+  IncomingRequest,
   PairingPrompt,
   PeerInfo,
   RemoteEntry,
@@ -47,6 +49,14 @@ export const api = {
     invoke<string>("fix_adapter_ip", { interfaceName }),
   cancelTransfer: (transferId: string) =>
     invoke<void>("cancel_transfer", { transferId }),
+  respondIncoming: (requestId: string, accept: boolean) =>
+    invoke<void>("respond_incoming", { requestId, accept }),
+  getHistory: () => invoke<HistoryEntry[]>("get_history"),
+  clearHistory: () => invoke<void>("clear_history"),
+  onIncomingRequest: (cb: (r: IncomingRequest) => void): Promise<UnlistenFn> =>
+    listen<IncomingRequest>("incoming-request", (e) => cb(e.payload)),
+  onIncomingClosed: (cb: (requestId: string) => void): Promise<UnlistenFn> =>
+    listen<string>("incoming-closed", (e) => cb(e.payload)),
   onTransfersUpdated: (cb: (jobs: TransferJob[]) => void): Promise<UnlistenFn> =>
     listen<TransferJob[]>("transfers-updated", (e) => cb(e.payload)),
   onPeersUpdated: (cb: (peers: PeerInfo[]) => void): Promise<UnlistenFn> =>
