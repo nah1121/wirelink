@@ -61,6 +61,24 @@ pub async fn browse_remote(peer: &PeerInfo, relative_path: &str) -> Result<Vec<R
     }
 }
 
+/// Send a text message / clipboard contents. The other PC's user is asked to accept it.
+pub async fn send_text_remote(peer: &PeerInfo, text: &str) -> Result<()> {
+    if text.is_empty() {
+        return Err(WireLinkError::Protocol("There is no text to send".into()));
+    }
+    if text.len() > crate::protocol::frames::MAX_TEXT_BYTES {
+        return Err(WireLinkError::Protocol("That text is too large (limit 1 MB)".into()));
+    }
+    let mut stream = connect_pinned(peer).await?;
+    write_json_frame(&mut stream, &RequestFrame::SendText { text: text.to_string() }).await?;
+    match read_json_frame::<_, ResponseFrame>(&mut stream).await? {
+        ResponseFrame::Ok { .. } => Ok(()),
+        ResponseFrame::Declined => Err(WireLinkError::Declined(format!("{} declined the message", peer.device_name))),
+        ResponseFrame::Error { message } => Err(WireLinkError::Protocol(message)),
+        other => Err(WireLinkError::Protocol(format!("Unexpected response: {other:?}"))),
+    }
+}
+
 pub async fn mkdir_remote(peer: &PeerInfo, relative_path: &str) -> Result<()> {
     let mut stream = connect_pinned(peer).await?;
     write_json_frame(

@@ -1,7 +1,9 @@
 use crate::config::AppConfig;
 use crate::error::{Result, WireLinkError};
 use crate::network::interface::is_peer_on_cable;
-use crate::protocol::frames::{read_json_frame, write_json_frame, RemoteEntry, RequestFrame, ResponseFrame};
+use crate::protocol::frames::{
+    read_json_frame, write_json_frame, RemoteEntry, RequestFrame, ResponseFrame, MAX_TEXT_BYTES,
+};
 use crate::security::path_guard::resolve_safe_path;
 use crate::security::tls::DeviceIdentity;
 use crate::network::discovery::PeerInfo;
@@ -53,6 +55,16 @@ pub struct ServerContext {
     pub peers: Arc<Mutex<HashMap<String, PeerInfo>>>,
     pub approvals: Approvals,
     pub on_approval: Arc<dyn Fn(ApprovalEvent) + Send + Sync>,
+    pub on_text: Arc<dyn Fn(ReceivedText) + Send + Sync>,
+}
+
+/// A text message that arrived and was accepted.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ReceivedText {
+    pub id: String,
+    pub peer_name: String,
+    pub text: String,
+    pub received_epoch: u64,
 }
 
 pub async fn run_server(
@@ -167,6 +179,7 @@ where
         on_transfers,
         approvals,
         on_approval,
+        on_text,
         ..
     } = ctx;
     let (device_id, device_name, shared_dir, download_dir, auto_accept, policy) = {
@@ -381,6 +394,43 @@ where
             )
             .await?;
         }
+        RequestFrame::SendText { text } => {
+            if text.len() > MAX_TEXT_BYTES {
+                write_json_frame(
+                    stream,
+                    &ResponseFrame::Error { message: "That text is too large (limit 1 MB)".into() },
+                )
+                .await?;
+                return Ok(());
+            }
+            let preview: String = text.chars().take(60).collect();
+            let request = IncomingRequest {
+                request_id: Uuid::new_v4().to_string(),
+                peer_name: peer_name.clone(),
+                kind: "text".into(),
+                label: preview,
+                file_count: 0,
+                total_bytes: text.len() as u64,
+            };
+            // Text is its own one-off question (no batch).
+            let accepted = approvals
+                .decide(&Uuid::new_v4().to_string(), request, auto_accept, |e| on_approval(e), PROMPT_TIMEOUT)
+                .await;
+            if !accepted {
+                write_json_frame(stream, &ResponseFrame::Declined).await?;
+                return Ok(());
+            }
+            on_text(ReceivedText {
+                id: Uuid::new_v4().to_string(),
+                peer_name,
+                text,
+                received_epoch: std::time::SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0),
+            });
+            write_json_frame(stream, &ResponseFrame::Ok { message: "Received".into(), blake3_hex: None }).await?;
+        }
         RequestFrame::PushDone { .. } => {
             write_json_frame(
                 stream,
@@ -494,6 +544,7 @@ mod tests {
         ctx: ServerContext,
         dir: std::path::PathBuf,
         prompts: Arc<Mutex<Vec<IncomingRequest>>>,
+        texts: Arc<Mutex<Vec<ReceivedText>>>,
     }
 
     fn rig(name: &str, auto_accept: bool, policy: DuplicatePolicy) -> Rig {
@@ -517,6 +568,8 @@ mod tests {
         };
         let prompts = Arc::new(Mutex::new(Vec::new()));
         let seen = prompts.clone();
+        let texts = Arc::new(Mutex::new(Vec::new()));
+        let texts_seen = texts.clone();
         let ctx = ServerContext {
             transfers: TransferManager::new(),
             on_transfers: Arc::new(|_| {}),
@@ -527,8 +580,9 @@ mod tests {
                     seen.lock().unwrap().push(r);
                 }
             }),
+            on_text: Arc::new(move |t| texts.lock().unwrap().push(t)),
         };
-        Rig { cfg: Arc::new(Mutex::new(cfg)), ctx, dir, prompts }
+        Rig { cfg: Arc::new(Mutex::new(cfg)), ctx, dir, prompts, texts: texts_seen }
     }
 
     fn batch(id: &str, count: u32) -> Option<BatchInfo> {
@@ -644,6 +698,43 @@ mod tests {
         assert!(matches!(push(&mut c, "f.txt", b"new", batch("d", 1)).await, ResponseFrame::Skipped));
         h.await.unwrap().unwrap();
         assert_eq!(fs::read(r.dir.join("down/f.txt")).unwrap(), b"old");
+    }
+
+    #[tokio::test]
+    async fn text_messages_are_delivered_or_declined() {
+        let r = rig("text_ok", true, DuplicatePolicy::Rename);
+        let (mut c, h) = connect(&r);
+        write_json_frame(&mut c, &RequestFrame::SendText { text: "hello clipboard".into() }).await.unwrap();
+        assert!(matches!(read_json_frame::<_, ResponseFrame>(&mut c).await.unwrap(), ResponseFrame::Ok { .. }));
+        h.await.unwrap().unwrap();
+        let got = r.texts.lock().unwrap().clone();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].text, "hello clipboard");
+        assert_eq!(got[0].peer_name, "laptop");
+
+        let r = rig("text_no", false, DuplicatePolicy::Rename);
+        let (mut c, h) = connect(&r);
+        let (approvals, prompts) = (r.ctx.approvals.clone(), r.prompts.clone());
+        tokio::spawn(async move {
+            loop {
+                if let Some(p) = prompts.lock().unwrap().first().cloned() {
+                    assert_eq!(p.kind, "text");
+                    approvals.respond(&p.request_id, false);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+        write_json_frame(&mut c, &RequestFrame::SendText { text: "secret".into() }).await.unwrap();
+        assert!(matches!(read_json_frame::<_, ResponseFrame>(&mut c).await.unwrap(), ResponseFrame::Declined));
+        h.await.unwrap().unwrap();
+        assert!(r.texts.lock().unwrap().is_empty(), "declined text must not be delivered");
+
+        let r = rig("text_big", true, DuplicatePolicy::Rename);
+        let (mut c, h) = connect(&r);
+        write_json_frame(&mut c, &RequestFrame::SendText { text: "x".repeat(MAX_TEXT_BYTES + 1) }).await.unwrap();
+        assert!(matches!(read_json_frame::<_, ResponseFrame>(&mut c).await.unwrap(), ResponseFrame::Error { .. }));
+        h.await.unwrap().unwrap();
     }
 
     #[tokio::test]

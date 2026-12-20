@@ -7,6 +7,7 @@ import type {
   IncomingRequest,
   PairingPrompt,
   PeerInfo,
+  ReceivedText,
   RemoteEntry,
   TransferJob,
 } from "./types";
@@ -54,6 +55,9 @@ export const api = {
     invoke<void>("cancel_transfer", { transferId }),
   respondIncoming: (requestId: string, accept: boolean) =>
     invoke<void>("respond_incoming", { requestId, accept }),
+  sendText: (peerId: string, text: string) => invoke<void>("send_text", { peerId, text }),
+  onTextReceived: (cb: (t: ReceivedText) => void): Promise<UnlistenFn> =>
+    listen<ReceivedText>("text-received", (e) => cb(e.payload)),
   getHistory: () => invoke<HistoryEntry[]>("get_history"),
   clearHistory: () => invoke<void>("clear_history"),
   onIncomingRequest: (cb: (r: IncomingRequest) => void): Promise<UnlistenFn> =>

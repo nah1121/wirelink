@@ -47,7 +47,13 @@ pub enum RequestFrame {
         relative_path: String,
         offset: u64,
     },
+    /// A short text message or clipboard contents (up to `MAX_TEXT_BYTES`).
+    SendText {
+        text: String,
+    },
 }
+
+pub const MAX_TEXT_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]

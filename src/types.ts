@@ -128,3 +128,10 @@ export interface PairingPrompt {
   fingerprint_short: string;
   pin: string;
 }
+
+export interface ReceivedText {
+  id: string;
+  peer_name: string;
+  text: string;
+  received_epoch: number;
+}

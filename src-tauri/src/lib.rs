@@ -106,6 +106,7 @@ pub fn run() {
             let approvals_srv = approvals.clone();
             tauri::async_runtime::spawn(async move {
                 let handle_tx = handle_srv.clone();
+                let handle_text = handle_srv.clone();
                 let on_tx = Arc::new(move |jobs: Vec<TransferJob>| {
                     let _ = handle_tx.emit("transfers-updated", jobs);
                 });
@@ -123,6 +124,9 @@ pub fn run() {
                     peers: peers_srv,
                     approvals: approvals_srv,
                     on_approval,
+                    on_text: Arc::new(move |t| {
+                        let _ = handle_text.emit("text-received", t);
+                    }),
                 };
                 if let Err(e) = run_server(cfg_srv, id_srv, ctx).await {
                     log::error!("WireLink server stopped: {e}");
@@ -164,6 +168,7 @@ pub fn run() {
             commands::cancel_transfer,
             commands::fix_adapter_ip,
             commands::respond_incoming,
+            commands::send_text,
             commands::get_history,
             commands::clear_history,
         ])
