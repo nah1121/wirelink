@@ -77,14 +77,8 @@ pub async fn mkdir_remote(peer: &PeerInfo, relative_path: &str) -> Result<()> {
     }
 }
 
-pub async fn push_file(
-    peer: PeerInfo,
-    local_path: &Path,
-    remote_subdir: &str,
-    transfers: TransferManager,
-    on_transfers: Arc<dyn Fn(Vec<TransferJob>) + Send + Sync>,
-    batch: Option<BatchInfo>,
-) -> Result<TransferJob> {
+/// Create a Queued send job so it shows up in the list before any network work starts.
+pub fn new_send_job(peer_name: &str, local_path: &Path, remote_subdir: &str) -> Result<TransferJob> {
     let file_name = local_path
         .file_name()
         .and_then(|n| n.to_str())
@@ -95,35 +89,61 @@ pub async fn push_file(
     } else {
         format!("{}/{}", remote_subdir.trim_end_matches('/'), safe_name)
     };
-    let total_bytes = fs::metadata(local_path)?.len();
-
-    let job_id = Uuid::new_v4().to_string();
-    let initial = TransferJob {
-        id: job_id.clone(),
+    Ok(TransferJob {
+        id: Uuid::new_v4().to_string(),
         direction: TransferDirection::Send,
-        peer_name: peer.device_name.clone(),
+        peer_name: peer_name.to_string(),
         file_name: safe_name,
-        relative_path: relative_path.clone(),
-        total_bytes,
+        relative_path,
+        total_bytes: fs::metadata(local_path)?.len(),
         transferred_bytes: 0,
         speed_bytes_per_sec: 0,
         blake3_hex: None,
-        status: TransferStatus::Transferring,
+        status: TransferStatus::Queued,
         error: None,
         resumed_from_byte: 0,
         saved_path: None,
-    };
-    transfers.upsert(initial.clone());
+    })
+}
+
+/// Send one file for an existing (queued) job. Any failure is recorded on the job.
+pub async fn push_file(
+    peer: PeerInfo,
+    local_path: &Path,
+    job_id: &str,
+    transfers: TransferManager,
+    on_transfers: Arc<dyn Fn(Vec<TransferJob>) + Send + Sync>,
+    batch: Option<BatchInfo>,
+) -> Result<TransferJob> {
+    let result = push_file_inner(&peer, local_path, job_id, &transfers, &on_transfers, batch).await;
+    if let Err(e) = &result {
+        let already_final = transfers.get(job_id).map(|j| j.status.is_finished()).unwrap_or(true);
+        if !already_final {
+            transfers.mark_failed(job_id, e.to_string());
+        }
+        on_transfers(transfers.list());
+    }
+    result
+}
+
+async fn push_file_inner(
+    peer: &PeerInfo,
+    local_path: &Path,
+    job_id: &str,
+    transfers: &TransferManager,
+    on_transfers: &Arc<dyn Fn(Vec<TransferJob>) + Send + Sync>,
+    batch: Option<BatchInfo>,
+) -> Result<TransferJob> {
+    let initial = transfers
+        .get(job_id)
+        .ok_or_else(|| WireLinkError::Protocol("Transfer job vanished".into()))?;
+    let relative_path = initial.relative_path.clone();
+    let total_bytes = initial.total_bytes;
+    let job_id = job_id.to_string();
+    transfers.set_status(&job_id, TransferStatus::Transferring);
     on_transfers(transfers.list());
 
-    let mut stream = match connect_pinned(&peer).await {
-        Ok(s) => s,
-        Err(e) => {
-            transfers.mark_failed(&job_id, e.to_string());
-            on_transfers(transfers.list());
-            return Err(e);
-        }
-    };
+    let mut stream = connect_pinned(peer).await?;
     write_json_frame(
         &mut stream,
         &RequestFrame::PushFileInit {

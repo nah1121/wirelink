@@ -410,3 +410,8 @@ body {
 .peer-warning li {
   margin-bottom: 3px;
 }
+
+.dropzone.dragging {
+  border-color: var(--accent);
+  background: rgba(34, 211, 238, 0.08);
+}

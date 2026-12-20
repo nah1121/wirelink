@@ -3,7 +3,7 @@ use crate::error::{Result, WireLinkError};
 use crate::network::diagnostics::{build_diagnostics, DiagnosticReport};
 use crate::network::discovery::PeerInfo;
 use crate::privilege::apply_cable_optimizations;
-use crate::protocol::client::{browse_remote, mkdir_remote, pull_file, push_file};
+use crate::protocol::client::{browse_remote, mkdir_remote, new_send_job, pull_file, push_file};
 use crate::protocol::frames::{BatchInfo, RemoteEntry};
 use crate::transfer::history::HistoryEntry;
 use crate::security::pairing;
@@ -144,19 +144,153 @@ fn emitter(app: &AppHandle) -> Arc<dyn Fn(Vec<TransferJob>) + Send + Sync> {
     })
 }
 
-/// One question for the whole send: the receiver asks its user once, not once per file.
-fn make_batch(label: String, files: &[PathBuf]) -> BatchInfo {
-    let total_bytes = files
-        .iter()
-        .filter_map(|f| std::fs::metadata(f).ok())
-        .map(|m| m.len())
-        .sum();
-    BatchInfo {
+/// What to send and where it goes on the other PC.
+#[derive(Clone)]
+pub struct SendTask {
+    pub peer_id: String,
+    pub local_path: PathBuf,
+    pub remote_subdir: String,
+}
+
+/// Expand files and folders into individual (file, destination folder) pairs.
+/// Folders keep their structure under the folder's own name.
+fn expand_paths(paths: &[PathBuf], remote_subdir: &str) -> Result<Vec<(PathBuf, String)>> {
+    let join = |base: &str, extra: &str| -> String {
+        match (base.trim_matches('/'), extra.trim_matches('/')) {
+            ("", e) => e.to_string(),
+            (b, "") => b.to_string(),
+            (b, e) => format!("{b}/{e}"),
+        }
+    };
+    let mut out = Vec::new();
+    for path in paths {
+        if path.is_dir() {
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| "folder".into());
+            let base = join(remote_subdir, &name);
+            for entry in WalkDir::new(path).into_iter().filter_map(|e| e.ok()) {
+                let p = entry.path();
+                if !p.is_file() {
+                    continue;
+                }
+                let Ok(rel) = p.strip_prefix(path) else { continue };
+                let parent = rel
+                    .parent()
+                    .map(|x| x.to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_default();
+                out.push((p.to_path_buf(), join(&base, &parent)));
+            }
+        } else if path.is_file() {
+            out.push((path.clone(), remote_subdir.trim_matches('/').to_string()));
+        } else {
+            return Err(WireLinkError::Protocol(format!("Not found: {}", path.display())));
+        }
+    }
+    if out.is_empty() {
+        return Err(WireLinkError::Protocol("Nothing to send (the folder has no files)".into()));
+    }
+    Ok(out)
+}
+
+fn batch_label(paths: &[PathBuf]) -> String {
+    match paths {
+        [one] => one
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "item".into()),
+        many => format!("{} items", many.len()),
+    }
+}
+
+/// Queue every file as a job (shown at once as "Queued"), then send them one after another
+/// in the background. The receiver is asked once for the whole batch.
+fn enqueue_send(
+    app: &AppHandle,
+    state: &State<'_, AppState>,
+    peer: PeerInfo,
+    peer_id: String,
+    items: Vec<(PathBuf, String)>,
+    label: String,
+) -> Result<Vec<TransferJob>> {
+    let mut jobs = Vec::new();
+    let mut total_bytes = 0u64;
+    for (path, subdir) in &items {
+        let job = new_send_job(&peer.device_name, path, subdir)?;
+        total_bytes += job.total_bytes;
+        state.transfers.upsert(job.clone());
+        if let Ok(mut t) = state.send_tasks.lock() {
+            t.insert(
+                job.id.clone(),
+                SendTask { peer_id: peer_id.clone(), local_path: path.clone(), remote_subdir: subdir.clone() },
+            );
+        }
+        jobs.push(job);
+    }
+    let on_tx = emitter(app);
+    on_tx(state.transfers.list());
+
+    let batch = BatchInfo {
         id: uuid::Uuid::new_v4().to_string(),
         label,
-        file_count: files.len() as u32,
+        file_count: jobs.len() as u32,
         total_bytes,
+    };
+    let queue: Vec<(String, PathBuf)> =
+        jobs.iter().zip(items.iter()).map(|(j, (p, _))| (j.id.clone(), p.clone())).collect();
+    let transfers = state.transfers.clone();
+    tauri::async_runtime::spawn(async move {
+        run_send_queue(peer, queue, batch, transfers, on_tx).await;
+    });
+    Ok(jobs)
+}
+
+async fn run_send_queue(
+    peer: PeerInfo,
+    queue: Vec<(String, PathBuf)>,
+    batch: BatchInfo,
+    transfers: TransferManager,
+    on_tx: Arc<dyn Fn(Vec<TransferJob>) + Send + Sync>,
+) {
+    let mut declined = false;
+    for (job_id, path) in queue {
+        if transfers.is_cancelled(&job_id) {
+            continue; // cancelled while still queued
+        }
+        if declined {
+            transfers.mark_declined(&job_id, format!("{} declined the transfer", peer.device_name));
+            on_tx(transfers.list());
+            continue;
+        }
+        let result = push_file(
+            peer.clone(),
+            &path,
+            &job_id,
+            transfers.clone(),
+            on_tx.clone(),
+            Some(batch.clone()),
+        )
+        .await;
+        if matches!(result, Err(WireLinkError::Declined(_))) {
+            declined = true; // do not keep knocking for every remaining file
+        }
     }
+}
+
+/// Send any mix of files and folders (also used for drag and drop).
+#[tauri::command]
+pub async fn send_paths(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    peer_id: String,
+    paths: Vec<String>,
+    remote_subdir: String,
+) -> Result<Vec<TransferJob>> {
+    let peer = find_peer(&state, &peer_id)?;
+    let paths: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
+    let items = expand_paths(&paths, &remote_subdir)?;
+    enqueue_send(&app, &state, peer, peer_id, items, batch_label(&paths))
 }
 
 #[tauri::command]
@@ -167,33 +301,9 @@ pub async fn send_files(
     file_paths: Vec<String>,
     remote_subdir: String,
 ) -> Result<Vec<TransferJob>> {
-    let peer = find_peer(&state, &peer_id)?;
-    let files: Vec<PathBuf> = file_paths.into_iter().map(PathBuf::from).collect();
-    let label = match files.as_slice() {
-        [one] => one
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_else(|| "file".into()),
-        many => format!("{} files", many.len()),
-    };
-    let batch = make_batch(label, &files);
-    let mut started_jobs = Vec::new();
-    for local_path in files {
-        let job = push_file(
-            peer.clone(),
-            &local_path,
-            &remote_subdir,
-            state.transfers.clone(),
-            emitter(&app),
-            Some(batch.clone()),
-        )
-        .await?;
-        started_jobs.push(job);
-    }
-    Ok(started_jobs)
+    send_paths(app, state, peer_id, file_paths, remote_subdir).await
 }
 
-/// Send a local folder recursively, keeping its structure. Sending is one question on the other PC.
 #[tauri::command]
 pub async fn send_folder(
     app: AppHandle,
@@ -202,58 +312,36 @@ pub async fn send_folder(
     folder_path: String,
     remote_subdir: String,
 ) -> Result<Vec<TransferJob>> {
-    let peer = find_peer(&state, &peer_id)?;
-    let root = PathBuf::from(&folder_path);
-    if !root.is_dir() {
-        return Err(WireLinkError::Protocol("Selected path is not a folder".into()));
-    }
-    let root_name = root
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("folder")
-        .to_string();
-    let base_remote = if remote_subdir.trim().is_empty() {
-        root_name.clone()
-    } else {
-        format!("{}/{}", remote_subdir.trim_end_matches('/'), root_name)
-    };
+    send_paths(app, state, peer_id, vec![folder_path], remote_subdir).await
+}
 
-    // (file, destination folder on the other PC); the receiver creates folders as files arrive.
-    let mut files: Vec<(PathBuf, String)> = Vec::new();
-    for entry in WalkDir::new(&root).into_iter().filter_map(|e| e.ok()) {
-        let path = entry.path();
-        if !path.is_file() {
-            continue;
-        }
-        let Ok(rel) = path.strip_prefix(&root) else { continue };
-        let parent_rel = rel
-            .parent()
-            .map(|p| p.to_string_lossy().replace('\\', "/"))
-            .unwrap_or_default();
-        let target_dir = if parent_rel.is_empty() {
-            base_remote.clone()
-        } else {
-            format!("{base_remote}/{parent_rel}")
-        };
-        files.push((path.to_path_buf(), target_dir));
-    }
-    let paths: Vec<PathBuf> = files.iter().map(|(p, _)| p.clone()).collect();
-    let batch = make_batch(root_name, &paths);
-
-    let mut jobs = Vec::new();
-    for (path, target_dir) in files {
-        let job = push_file(
-            peer.clone(),
-            &path,
-            &target_dir,
-            state.transfers.clone(),
-            emitter(&app),
-            Some(batch.clone()),
-        )
-        .await?;
-        jobs.push(job);
-    }
-    Ok(jobs)
+/// Run a failed, declined or cancelled send again as a fresh one-file request.
+#[tauri::command]
+pub async fn retry_transfer(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    transfer_id: String,
+) -> Result<()> {
+    let task = state
+        .send_tasks
+        .lock()
+        .map_err(|_| WireLinkError::Protocol("Lock error".into()))?
+        .get(&transfer_id)
+        .cloned()
+        .ok_or_else(|| WireLinkError::Protocol("Only sends can be retried".into()))?;
+    let peer = find_peer(&state, &task.peer_id)?;
+    enqueue_send(
+        &app,
+        &state,
+        peer,
+        task.peer_id.clone(),
+        vec![(task.local_path.clone(), task.remote_subdir.clone())],
+        task.local_path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "file".into()),
+    )
+    .map(|_| ())
 }
 
 #[tauri::command]
@@ -355,4 +443,41 @@ fn find_peer(state: &State<'_, AppState>, peer_id: &str) -> Result<PeerInfo> {
     map.get(peer_id)
         .cloned()
         .ok_or_else(|| WireLinkError::PeerNotFound(peer_id.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn folders_keep_their_structure_and_files_go_to_the_target_folder() {
+        let root = std::env::temp_dir().join(format!("wirelink_expand_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("photos/2024/trip")).unwrap();
+        std::fs::create_dir_all(root.join("photos/empty")).unwrap();
+        std::fs::write(root.join("photos/a.jpg"), b"1").unwrap();
+        std::fs::write(root.join("photos/2024/trip/b.jpg"), b"2").unwrap();
+        std::fs::write(root.join("note.txt"), b"3").unwrap();
+
+        let items = expand_paths(&[root.join("photos"), root.join("note.txt")], "inbox").unwrap();
+        let mut got: Vec<(String, String)> = items
+            .iter()
+            .map(|(p, d)| (p.file_name().unwrap().to_string_lossy().to_string(), d.clone()))
+            .collect();
+        got.sort();
+        assert_eq!(
+            got,
+            vec![
+                ("a.jpg".to_string(), "inbox/photos".to_string()),
+                ("b.jpg".to_string(), "inbox/photos/2024/trip".to_string()),
+                ("note.txt".to_string(), "inbox".to_string()),
+            ]
+        );
+        // No destination subfolder: folder lands under its own name at the top.
+        let top = expand_paths(&[root.join("photos")], "").unwrap();
+        assert!(top.iter().any(|(_, d)| d == "photos"));
+        assert!(expand_paths(&[root.join("missing")], "").is_err());
+        assert!(expand_paths(&[root.join("photos/empty")], "").is_err(), "an empty folder has nothing to send");
+        let _ = std::fs::remove_dir_all(root);
+    }
 }

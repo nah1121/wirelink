@@ -28,6 +28,8 @@ pub struct AppState {
     pub identity: DeviceIdentity,
     pub approvals: Approvals,
     pub history: History,
+    /// What each send job was, so a failed one can be retried.
+    pub send_tasks: Arc<Mutex<HashMap<String, commands::SendTask>>>,
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -53,6 +55,7 @@ pub fn run() {
         identity: identity.clone(),
         approvals: approvals.clone(),
         history: history.clone(),
+        send_tasks: Arc::new(Mutex::new(HashMap::new())),
     };
 
     tauri::Builder::default()
@@ -153,6 +156,8 @@ pub fn run() {
             commands::create_remote_dir,
             commands::send_files,
             commands::send_folder,
+            commands::send_paths,
+            commands::retry_transfer,
             commands::pull_remote_file,
             commands::pull_remote_folder,
             commands::get_transfers,
