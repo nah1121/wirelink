@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024" role="img" aria-label="WireLink (small sizes)">
+  <title>WireLink</title>
+  <!-- Bolder version for 16 to 32 px: bigger tiles, thicker arrow. -->
+  <rect width="1024" height="1024" rx="200" fill="#0d1017"/>
+  <rect x="44" y="236" width="440" height="552" rx="110" fill="#38baf6"/>
+  <rect x="540" y="236" width="440" height="552" rx="110" fill="#3bb64e"/>
+  <g fill="none" stroke="#ffffff" stroke-width="124" stroke-linecap="round" stroke-linejoin="round">
+    <line x1="236" y1="512" x2="788" y2="512"/>
+    <polyline points="340,376 224,512 340,648"/>
+    <polyline points="684,376 800,512 684,648"/>
+  </g>
+</svg>
