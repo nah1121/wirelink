@@ -4,15 +4,14 @@ use crate::network::interface::peer_socket_addr;
 use crate::protocol::frames::{read_json_frame, write_json_frame, RemoteEntry, RequestFrame, ResponseFrame};
 use crate::security::path_guard::{resolve_safe_path, sanitize_component};
 use crate::security::tls::DeviceIdentity;
-use crate::transfer::hasher::{blake3_file_hex_async, check_free_space, part_path_for, CHUNK_SIZE};
+use crate::transfer::hasher::{check_free_space, part_path_for};
 use crate::transfer::manager::{TransferDirection, TransferJob, TransferManager, TransferStatus};
+use crate::transfer::pipeline::{hash_prefix_async, recv_file, send_file};
 use rustls::pki_types::ServerName;
-use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use uuid::Uuid;
@@ -33,6 +32,7 @@ async fn connect_pinned(peer: &PeerInfo) -> Result<tokio_rustls::client::TlsStre
             ))
         })??;
     let _ = tcp.set_nodelay(true);
+    crate::protocol::tune_socket(&tcp);
     let server_name = ServerName::try_from("wirelink.local".to_string())
         .map_err(|e| WireLinkError::Tls(e.to_string()))?;
     let tls = connector
@@ -104,21 +104,19 @@ pub async fn push_file(
         transferred_bytes: 0,
         speed_bytes_per_sec: 0,
         blake3_hex: None,
-        status: TransferStatus::Hashing,
+        status: TransferStatus::Transferring,
         error: None,
         resumed_from_byte: 0,
     };
     transfers.upsert(initial.clone());
     on_transfers(transfers.list());
 
-    let blake3_hex = blake3_file_hex_async(local_path.to_path_buf()).await?;
     let mut stream = connect_pinned(&peer).await?;
     write_json_frame(
         &mut stream,
         &RequestFrame::PushFileInit {
             relative_path,
             total_bytes,
-            blake3_hex: blake3_hex.clone(),
         },
     )
     .await?;
@@ -133,31 +131,35 @@ pub async fn push_file(
         other => return Err(WireLinkError::Protocol(format!("Unexpected response: {other:?}"))),
     };
 
-    let mut file = File::open(local_path)?;
-    file.seek(SeekFrom::Start(resume_offset))?;
-    let mut sent = resume_offset;
-    let mut buf = vec![0u8; CHUNK_SIZE];
-    let started = Instant::now();
-
-    loop {
-        if transfers.is_cancelled(&job_id) {
-            return Err(WireLinkError::Cancelled);
-        }
-        let n = file.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        stream.write_all(&buf[..n]).await?;
-        sent += n as u64;
-        let elapsed = started.elapsed().as_secs_f64().max(0.05);
-        let speed = ((sent - resume_offset) as f64 / elapsed) as u64;
-        transfers.update_progress(&job_id, sent, speed, TransferStatus::Transferring);
+    // Only a resumed upload needs a hash up front (of the part the peer already has).
+    let hasher = if resume_offset > 0 {
+        transfers.update_progress(&job_id, resume_offset, 0, TransferStatus::Hashing);
         on_transfers(transfers.list());
-    }
-    stream.flush().await?;
+        hash_prefix_async(local_path.to_path_buf(), resume_offset).await?
+    } else {
+        blake3::Hasher::new()
+    };
+
+    let started = Instant::now();
+    let blake3_hex = send_file(
+        &mut stream,
+        local_path,
+        resume_offset,
+        total_bytes,
+        hasher,
+        |sent| {
+            let elapsed = started.elapsed().as_secs_f64().max(0.05);
+            let speed = ((sent - resume_offset) as f64 / elapsed) as u64;
+            transfers.update_progress(&job_id, sent, speed, TransferStatus::Transferring);
+            on_transfers(transfers.list());
+        },
+        || transfers.is_cancelled(&job_id),
+    )
+    .await?;
 
     transfers.update_progress(&job_id, total_bytes, 0, TransferStatus::Verifying);
     on_transfers(transfers.list());
+    write_json_frame(&mut stream, &RequestFrame::PushDone { blake3_hex: blake3_hex.clone() }).await?;
 
     match read_json_frame::<_, ResponseFrame>(&mut stream).await? {
         ResponseFrame::Ok { .. } => {
@@ -207,14 +209,13 @@ pub async fn pull_file(
     )
     .await?;
 
-    let (file_name, total_bytes, expected_hash, start_offset) =
+    let (file_name, total_bytes, start_offset) =
         match read_json_frame::<_, ResponseFrame>(&mut stream).await? {
             ResponseFrame::PullReady {
                 file_name,
                 total_bytes,
-                blake3_hex,
                 start_offset,
-            } => (file_name, total_bytes, blake3_hex, start_offset),
+            } => (file_name, total_bytes, start_offset),
             ResponseFrame::Error { message } => return Err(WireLinkError::Protocol(message)),
             other => return Err(WireLinkError::Protocol(format!("Unexpected response: {other:?}"))),
         };
@@ -239,43 +240,56 @@ pub async fn pull_file(
     transfers.upsert(initial.clone());
     on_transfers(transfers.list());
 
-    let mut file = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .open(&part_path)?;
-    file.seek(SeekFrom::Start(start_offset))?;
-
-    let mut received = start_offset;
-    let mut buf = vec![0u8; CHUNK_SIZE];
-    let started = Instant::now();
-
-    while received < total_bytes {
-        if transfers.is_cancelled(&job_id) {
-            return Err(WireLinkError::Cancelled);
-        }
-        let remaining = (total_bytes - received) as usize;
-        let to_read = remaining.min(CHUNK_SIZE);
-        let n = stream.read(&mut buf[..to_read]).await?;
-        if n == 0 {
-            transfers.mark_failed(&job_id, "Download interrupted (resumable)".into());
-            on_transfers(transfers.list());
-            return Err(WireLinkError::Protocol("Unexpected EOF during download".into()));
-        }
-        file.write_all(&buf[..n])?;
-        received += n as u64;
-        let elapsed = started.elapsed().as_secs_f64().max(0.05);
-        let speed = ((received - start_offset) as f64 / elapsed) as u64;
-        transfers.update_progress(&job_id, received, speed, TransferStatus::Transferring);
+    // Hash the part we already have (resume only); everything else is hashed as it arrives.
+    let hasher = if start_offset > 0 {
+        transfers.update_progress(&job_id, start_offset, 0, TransferStatus::Hashing);
         on_transfers(transfers.list());
-    }
-    file.flush()?;
-    drop(file);
+        hash_prefix_async(part_path.clone(), start_offset).await?
+    } else {
+        blake3::Hasher::new()
+    };
+
+    let started = Instant::now();
+    let received = recv_file(
+        &mut stream,
+        &part_path,
+        start_offset,
+        total_bytes,
+        hasher,
+        |got| {
+            let elapsed = started.elapsed().as_secs_f64().max(0.05);
+            let speed = ((got - start_offset) as f64 / elapsed) as u64;
+            transfers.update_progress(&job_id, got, speed, TransferStatus::Transferring);
+            on_transfers(transfers.list());
+        },
+        || transfers.is_cancelled(&job_id),
+    )
+    .await;
+    let actual = match received {
+        Ok(h) => h,
+        Err(e) => {
+            transfers.mark_failed(&job_id, e.to_string());
+            on_transfers(transfers.list());
+            return Err(e);
+        }
+    };
 
     transfers.update_progress(&job_id, total_bytes, 0, TransferStatus::Verifying);
     on_transfers(transfers.list());
 
-    let actual = blake3_file_hex_async(part_path.clone()).await?;
+    // The sender's digest follows the data.
+    let expected_hash = match read_json_frame::<_, ResponseFrame>(&mut stream).await? {
+        ResponseFrame::Ok { blake3_hex: Some(h), .. } => h,
+        ResponseFrame::Error { message } => {
+            transfers.mark_failed(&job_id, message.clone());
+            on_transfers(transfers.list());
+            return Err(WireLinkError::Protocol(message));
+        }
+        other => return Err(WireLinkError::Protocol(format!("Unexpected response: {other:?}"))),
+    };
     if !actual.eq_ignore_ascii_case(&expected_hash) {
+        // A mismatch after a resume means the source changed; start clean next time.
+        let _ = fs::remove_file(&part_path);
         let err = WireLinkError::ChecksumMismatch {
             expected: expected_hash,
             actual,

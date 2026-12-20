@@ -21,9 +21,13 @@ pub enum RequestFrame {
     Mkdir {
         relative_path: String,
     },
+    /// Start (or resume) an upload. The file hash is not known up front: it follows the data in `PushDone`.
     PushFileInit {
         relative_path: String,
         total_bytes: u64,
+    },
+    /// Sent after the last data byte of an upload; carries the BLAKE3 digest of the whole file.
+    PushDone {
         blake3_hex: String,
     },
     PullFile {
@@ -50,7 +54,6 @@ pub enum ResponseFrame {
     PullReady {
         file_name: String,
         total_bytes: u64,
-        blake3_hex: String,
         start_offset: u64,
     },
     Ok {
