@@ -642,7 +642,9 @@ pub struct UpdateInfo {
 pub async fn check_for_update(app: AppHandle, pending: State<'_, PendingUpdate>) -> Result<Option<UpdateInfo>> {
     use tauri_plugin_updater::UpdaterExt;
     let updater = app
-        .updater()
+        .updater_builder()
+        .timeout(std::time::Duration::from_secs(20))
+        .build()
         .map_err(|e| WireLinkError::Protocol(format!("Updates are not set up: {e}")))?;
     match updater.check().await {
         Ok(Some(u)) => {

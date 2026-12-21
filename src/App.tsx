@@ -147,6 +147,7 @@ export default function App() {
   const [remotePath, setRemotePath] = useState<string>("");
   const [newDirName, setNewDirName] = useState<string>("");
   const [statusMessage, setStatusMessage] = useState<string>("");
+  const [updateNote, setUpdateNote] = useState<string>("");
   const [pairingPrompt, setPairingPrompt] = useState<PairingPrompt | null>(null);
   const [dragging, setDragging] = useState(false);
   const [theme, setTheme] = useState<ThemeChoice>(loadTheme());
@@ -253,12 +254,13 @@ export default function App() {
 
   async function handleCheckUpdate() {
     setUpdateBusy(true);
+    setUpdateNote("Checking for updates...");
     try {
       const found = await api.checkForUpdate();
       setUpdate(found);
-      setStatusMessage(found ? `Version ${found.version} is available.` : "WireLink is up to date.");
+      setUpdateNote(found ? `Version ${found.version} is available.` : "WireLink is up to date.");
     } catch (e) {
-      setStatusMessage(String(e));
+      setUpdateNote(String(e));
     } finally {
       setUpdateBusy(false);
     }
@@ -1235,7 +1237,15 @@ export default function App() {
                   <button className="btn" disabled={updateBusy} onClick={() => void handleCheckUpdate()}>
                     <RefreshCw size={13} /> Check for updates
                   </button>
+                  {update && (
+                    <button className="btn primary" disabled={updateBusy} onClick={() => void handleInstallUpdate()}>
+                      Install {update.version} and restart
+                    </button>
+                  )}
                 </div>
+                {updateNote && (
+                  <div style={{ marginTop: 8, fontSize: 13, color: "var(--text)" }}>{updateNote}</div>
+                )}
               </div>
             </div>
           )}
