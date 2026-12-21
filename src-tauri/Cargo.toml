@@ -1,6 +1,6 @@
 [package]
 name = "wirelink"
-version = "0.2.1"
+version = "0.2.2"
 description = "Cross-OS cable-only bidirectional file transfer & remote folder browser over USB4/Thunderbolt and Ethernet"
 authors = ["WireLink"]
 edition = "2021"
