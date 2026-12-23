@@ -1,6 +1,6 @@
 //! What the interface can ask for. Everything that may take time is async or on another thread.
 
-use crate::config::{lock, DuplicatePolicy, KnownDevice, SettingsPatch};
+use crate::config::{lock, DuplicatePolicy, KnownDevice, LinkMode, SettingsPatch};
 use crate::error::{Result, WireLinkError};
 use crate::network::diagnostics::{build_diagnostics, DiagnosticReport};
 use crate::network::discovery::PeerInfo;
@@ -9,7 +9,7 @@ use crate::transfer::approvals::IncomingRequest;
 use crate::transfer::engine::{Engine, ReceivedText};
 use crate::transfer::history::HistoryEntry;
 use crate::transfer::store::{BatchView, FilesPage, Root};
-use crate::{RecentLog, StartNotes};
+use crate::{Chosen, RecentLog, StartNotes};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -40,6 +40,8 @@ pub struct SettingsView {
     close_to_tray: bool,
     notifications: bool,
     onboarded: bool,
+    mode: LinkMode,
+    discoverable: bool,
 }
 
 fn settings(e: &Engine) -> SettingsView {
@@ -56,6 +58,8 @@ fn settings(e: &Engine) -> SettingsView {
         close_to_tray: c.close_to_tray,
         notifications: c.notifications,
         onboarded: c.onboarded,
+        mode: c.mode,
+        discoverable: c.discoverable,
     }
 }
 
@@ -124,7 +128,17 @@ pub async fn update_settings(app: AppHandle, e: Eng<'_>, patch: SettingsPatch) -
         }
     }
     let history = patch.history_enabled;
+    let mode = patch.mode;
     lock(&e.cfg).apply(patch)?;
+    if let Some(m) = mode {
+        crate::network::interface::set_wireless(m == LinkMode::Wireless);
+        if m == LinkMode::Wired {
+            lock(&e.peers).retain(|_, p| !p.cable_kind.is_shared());
+            let _ = app.emit("peers", peers(&e));
+        }
+        let error = lock(&e.listener_error).clone();
+        let _ = app.emit("diagnostics", blocking(move || build_diagnostics(error)).await?);
+    }
     if let Some(on) = history {
         e.history.set_enabled(on);
     }
@@ -172,6 +186,28 @@ pub async fn start_pairing(e: Eng<'_>, device_id: String) -> Result<String> {
     }
 }
 
+/// For networks that keep computers from finding each other: ask one address directly.
+#[tauri::command]
+pub async fn find_address(e: Eng<'_>, address: String) -> Result<String> {
+    let Ok(ip) = address.trim().parse::<std::net::Ipv4Addr>() else {
+        return fail("Enter an address like 192.168.1.20. It is on the Computers page of the other computer.");
+    };
+    if !blocking(move || crate::network::interface::is_peer_on_cable((ip, 1).into())).await? {
+        return fail(format!("{ip} is not on the same network as this computer."));
+    }
+    lock(&e.hints).typed.insert(ip, None);
+    for _ in 0..30 {
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        let found = lock(&e.hints).typed.get(&ip).cloned().flatten();
+        if let Some(name) = found {
+            lock(&e.hints).typed.remove(&ip);
+            return Ok(name);
+        }
+    }
+    lock(&e.hints).typed.remove(&ip);
+    fail(format!("Nothing answered at {ip}. Check that WireLink is open there and set to Wireless. Guest networks often block computers from reaching each other."))
+}
+
 #[tauri::command]
 pub fn respond_pairing(e: Eng, session_id: String, accept: bool) -> bool {
     e.pairing.respond(&session_id, accept)
@@ -193,6 +229,12 @@ pub async fn make_folder(e: Eng<'_>, device_id: String, path: String) -> Result<
 #[tauri::command]
 pub async fn send_paths(e: Eng<'_>, device_id: String, paths: Vec<PathBuf>, dest: Option<String>, label: Option<String>) -> Result<String> {
     e.send(&device_id, paths, dest.unwrap_or_default(), label)
+}
+
+/// Files chosen in the right-click menu, the tray or the Dock. Handed out once.
+#[tauri::command]
+pub fn take_chosen(chosen: State<Chosen>) -> Vec<String> {
+    std::mem::take(&mut *lock(&chosen.0))
 }
 
 #[tauri::command]
@@ -483,6 +525,10 @@ pub async fn install_update(app: AppHandle, e: Eng<'_>, pending: State<'_, Pendi
     // On Windows the installer ends this process right away.
     e.store.persist(true);
     e.history.flush();
-    update.install(bytes).map_err(|e| WireLinkError::Protocol(format!("The update could not be installed: {e}")))?;
+    crate::outbox::before_update();
+    update.install(bytes).map_err(|e| {
+        crate::outbox::update_failed();
+        WireLinkError::Protocol(format!("The update could not be installed: {e}"))
+    })?;
     app.restart()
 }

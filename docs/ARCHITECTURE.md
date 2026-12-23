@@ -17,9 +17,16 @@ This describes version 0.3. The original plan in [wirelink_engineering_spec.md](
 
 To see the interface with made-up data in a normal browser, run `npm run dev` and open `http://localhost:1420/?s=busy`. Other scenes: `new`, `offline`, `empty`, `ask`, `text`, `pair`. This data is not part of released builds.
 
-## Only over the cable
+## Wired and wireless
 
-`network/interface.rs` decides which adapters are a direct cable. Wi-Fi, virtual and VPN adapters, and adapters that lead to a router, are not used. Announcements go out only on cable adapters, and the server refuses connections that arrive any other way.
+`network/interface.rs` decides which adapters are used. Announcements go out only on those, and the server refuses connections that arrive any other way.
+
+- **Wired:** direct cables only. Wi-Fi, virtual and VPN adapters, and adapters that lead to a router, are not used.
+- **Wireless:** also Wi-Fi, the hotspot of this computer and adapters that lead to a router. The other computer must be on the same subnet. VPN and other virtual adapters are never used.
+
+When a computer is heard in several ways, a direct cable wins over a router cable, and that over Wi-Fi. The engine looks up the address again for every file, so a running batch follows.
+
+Many routers drop announcements to everybody. So on a shared network WireLink also sends them straight to the computers it knows, answers those who ask, and asks up to 253 neighbouring addresses when it arrives and every 30 seconds while nobody is there. People can also type in an address.
 
 - TCP 54321: transfers and pairing
 - UDP 54322: announcements, by multicast (`239.255.77.76` and `ff02::77:76`) and link-local broadcast
@@ -38,6 +45,10 @@ All connections use TLS 1.3 with certificates on both ends. After pairing, a dif
 - Every message is a 4-byte length followed by JSON. File data follows as raw bytes.
 - Data goes to `<name>.wirelink.part` first. It gets its final name only after both computers agree on the BLAKE3 checksum of the whole file.
 - A transfer continues from the partial file after a pause, a pulled cable or a restart.
+- Files of 16 MB and more use up to three extra connections (`transfer/lanes.rs`), because encrypting one connection keeps one processor core busy. Blocks of 1 MB are dealt out in turn and put back in order before they are hashed and written, so a partial file never has gaps. The other side offers a one-time token, and only the computer that the file belongs to can join with it.
+- A full disk or a missing drive is not the fault of a file, so it pauses the batch on both computers and gives the reason.
+- A send to a paired computer that is not connected waits. Batches that were not paused when the app closed go on when it starts again.
+- Files chosen in the right-click menu, the tray or the Dock go through a small folder (`outbox.rs`), because Windows starts one copy of the app for each selected file.
 - Connections are reused, and up to four files are sent at once. This matters most for folders with many small files.
 - Pause, resume and cancel work from both computers.
 

@@ -18,6 +18,8 @@ pub fn provider() -> rustls::crypto::CryptoProvider {
     rustls::crypto::ring::default_provider()
 }
 
+pub const PIN_MISMATCH: &str = "TLS fingerprint mismatch";
+
 /// Application protocol name that asks the server for the pairing exchange instead of a transfer.
 pub const PAIRING_ALPN: &[u8] = b"wirelink-pair/1";
 
@@ -225,7 +227,7 @@ impl rustls::client::danger::ServerCertVerifier for PinnedCertVerifier {
             Ok(rustls::client::danger::ServerCertVerified::assertion())
         } else {
             Err(rustls::Error::General(format!(
-                "TLS fingerprint mismatch: expected {}, got {}",
+                "{PIN_MISMATCH}: expected {}, got {}",
                 self.expected_sha256_hex, actual
             )))
         }

@@ -1,4 +1,4 @@
-/* Made-up data for `npm run dev` in a normal browser. Pick a scene with ?s=busy|new|offline|empty|ask|text|pair. */
+/* Made-up data for `npm run dev` in a normal browser. Pick a scene with ?s=busy|new|offline|empty|ask|text|pair|send. Add &wifi for wireless mode. */
 import type { Batch, Device, Diagnostics, HistoryEntry, Peer, RemoteEntry, Settings, Snapshot } from "./types";
 
 const scene = new URLSearchParams(location.search).get("s") ?? "busy";
@@ -31,6 +31,7 @@ let settings: Settings = {
   device_name: "Home Laptop", shared_dir: "C:\\Users\\me\\WireLinkShared", shared_warning: null,
   download_dir: "C:\\Users\\me\\Downloads\\WireLink", auto_accept: false, duplicate_policy: "rename", history_enabled: true,
   start_with_windows: false, close_to_tray: true, notifications: true, onboarded: !fresh,
+  mode: new URLSearchParams(location.search).has("wifi") ? "wireless" : "wired", discoverable: true,
 };
 let devices = fresh ? [] : [device("p1", "Studio PC", "windows"), device("p2", "MacBook Air", "macos")];
 const peers: Peer[] = fresh ? [peer("p3", "Office PC", { trusted: false })]
@@ -56,6 +57,13 @@ const diag: Diagnostics = scene === "empty" ? {
 };
 const entry = (name: string, is_dir: boolean, size: number, ago: number, base: string): RemoteEntry =>
   ({ name, is_dir, size, modified_epoch: now - ago, relative_path: base ? `${base}/${name}` : name });
+if (settings.mode === "wireless") {
+  peers.forEach((p) => Object.assign(p, { cable_kind: "wifi", interface_name: "WiFi", ip: "192.168.1.31" }));
+  Object.assign(diag, scene === "empty" ? { status: "no_network", headline: "This computer is not on a network", recommendations: ["Connect both computers to the same Wi-Fi or router."] } : {
+    headline: "Network ready: Wi-Fi",
+    active_interfaces: [{ name: "WiFi", description: "Intel(R) Wi-Fi 6E AX211 160MHz", ip: "192.168.1.20", kind: "wifi", has_default_gateway: true, is_link_local: false, speed_hint_mbps: 1201, eligible_for_binding: true, note: "" }],
+  });
+}
 const history: HistoryEntry[] = [
   { id: "h1", direction: "receive", peer_name: "Studio PC", file_name: "Budget 2026.xlsx", total_bytes: 482000, status: "completed", error: null, saved_path: "x", finished_epoch: now - 900, file_count: 1, files_failed: 0, text: null },
   { id: "h2", direction: "send", peer_name: "Studio PC", file_name: "Projects", total_bytes: 1.2e9, status: "partial", error: null, saved_path: null, finished_epoch: now - 4000, file_count: 340, files_failed: 2, text: null },
@@ -72,6 +80,7 @@ const calls: Record<string, (a: any) => unknown> = {
   get_diagnostics: () => diag,
   update_settings: ({ patch }) => (settings = { ...settings, ...patch }),
   update_device: ({ deviceId, patch }) => (devices = devices.map((d) => (d.device_id === deviceId ? { ...d, ...patch } : d))),
+  find_address: () => "Office PC",
   start_pairing: () => { emit("pairing", view("connecting")); setTimeout(() => emit("pairing", view("compare")), 600); return "s"; },
   respond_pairing: ({ accept }) => { emit("pairing", view(accept ? "waiting" : "failed")); if (accept) setTimeout(() => emit("pairing", view("done")), 1500); return true; },
   browse: ({ path }) => path.includes("Empty") ? [] : [
@@ -85,6 +94,7 @@ const calls: Record<string, (a: any) => unknown> = {
     ].filter((f) => !onlyFailed || f.state === "failed");
     return { total: all.length, files: all };
   },
+  take_chosen: () => (scene === "send" ? ["C:\\Users\\me\\Pictures\\Summer trip", "C:\\Users\\me\\Budget.xlsx"] : []),
   leftover_files: () => ({ files: 3, bytes: 1.4e9 }),
   clean_leftovers: () => ({ files: 3, bytes: 1.4e9 }),
   personal_folders: () => ["Documents", "Pictures", "Desktop", "Downloads"].map((n) => ({ name: n, path: `C:\\Users\\me\\${n}` })),

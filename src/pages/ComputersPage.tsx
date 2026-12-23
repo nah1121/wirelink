@@ -8,21 +8,24 @@ import { useApp } from "../state";
 import type { Device, Peer } from "../types";
 
 export function ComputersPage() {
-  const { peers, devices, diag, targets } = useApp();
+  const { peers, devices, diag, targets, settings } = useApp();
+  const wireless = settings.mode === "wireless";
   const strangers = peers.filter((p) => !p.trusted);
   return (
     <>
       <header className="page-head"><h1>Computers</h1></header>
       <section>
-        <h2>On the cable, not paired</h2>
+        <h2>{wireless ? "Nearby, not paired" : "On the cable, not paired"}</h2>
         {strangers.length === 0 ? (
-          <Empty title={peers.length > 0 ? "No other computers on the cable" : "No computer found on the cable"}>
-            {peers.length > 0 ? "Every computer on the cable is already paired."
+          <Empty title={peers.length > 0 ? "No other computers found" : wireless ? "No computer found" : "No computer found on the cable"}>
+            {peers.length > 0 ? "Every computer that is connected is already paired."
+              : wireless ? "Open WireLink on the other computer, set it to Wireless, and connect it to the same Wi-Fi or router. It shows up here within a few seconds."
               : "Install WireLink on the other computer, open it, and connect the two with a cable. It shows up here within a few seconds."}
           </Empty>
         ) : (
           <ul className="cards">{strangers.map((p) => <Stranger key={p.device_id} p={p} />)}</ul>
         )}
+        {wireless && <FindByAddress />}
       </section>
       {devices.length > 0 && (
         <section>
@@ -33,7 +36,7 @@ export function ComputersPage() {
         </section>
       )}
       <section>
-        <h2>Cables on this computer</h2>
+        <h2>{wireless ? "Connections of this computer" : "Cables on this computer"}</h2>
         {diag && diag.active_interfaces.length > 0 ? (
           <div className="group">
             {diag.active_interfaces.map((a) => (
@@ -51,12 +54,41 @@ export function ComputersPage() {
             ))}
           </div>
         ) : (
-          <Empty title="No cable connected">
-            Use a network cable, a USB network adapter, or a USB4 or Thunderbolt cable. Charging cables carry no data between computers.
+          <Empty title={wireless ? "Not connected" : "No cable connected"}>
+            {wireless ? "Connect to a Wi-Fi network or a router." : "Use a network cable, a USB network adapter, or a USB4 or Thunderbolt cable. Charging cables carry no data between computers."}
           </Empty>
         )}
       </section>
     </>
+  );
+}
+
+/** Some networks keep computers from noticing each other but still let them connect. */
+function FindByAddress() {
+  const { diag, say, fail } = useApp();
+  const [address, setAddress] = useState("");
+  const [busy, setBusy] = useState(false);
+  const mine = diag?.active_interfaces.filter((a) => a.eligible_for_binding && /^\d+\./.test(a.ip)).map((a) => a.ip) ?? [];
+  return (
+    <div className="group">
+      <form
+        className="row"
+        onSubmit={(e) => {
+          e.preventDefault();
+          setBusy(true);
+          api.findAddress(address).then((n) => { say(`Found ${n}.`); setAddress(""); }, fail).finally(() => setBusy(false));
+        }}
+      >
+        <label className="row-text" htmlFor="address">
+          <span>Not in the list? Enter its address</span>
+          <small>{mine.length > 0 ? `This computer's address is ${mine.join(" or ")}` : "This computer has no address yet"}</small>
+        </label>
+        <div className="row-actions">
+          <input id="address" type="text" inputMode="decimal" placeholder="192.168.1.20" value={address} onChange={(e) => setAddress(e.target.value)} />
+          <button type="submit" className="btn" disabled={busy || !address.trim()}>{busy ? "Looking…" : "Find"}</button>
+        </div>
+      </form>
+    </div>
   );
 }
 

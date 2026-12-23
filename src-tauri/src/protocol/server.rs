@@ -9,6 +9,7 @@ use crate::security::tls::{sha256_hex, PAIRING_ALPN};
 use crate::transfer::approvals::{Answer, IncomingRequest, PROMPT_TIMEOUT};
 use crate::transfer::engine::{store_received, AppEvent, Engine, ReceivedText};
 use crate::transfer::files::*;
+use crate::transfer::lanes::{self, Job, Offer, Span, LANES_FROM};
 use crate::transfer::pipeline::{guarded, hash_prefix_async, recv_file, send_file};
 use crate::transfer::store::*;
 use std::collections::HashMap;
@@ -21,10 +22,13 @@ use tokio::net::TcpListener;
 use tokio_rustls::LazyConfigAcceptor;
 use uuid::Uuid;
 
-const MAX_HANDSHAKES: usize = 32;
-const MAX_SESSIONS: usize = 64;
-/// Room for four files at once, browsing, control messages and reachability checks.
-const MAX_PER_ADDRESS: usize = 24;
+const MAX_HANDSHAKES: usize = 128;
+/// Anybody can start a handshake, so one address never gets all of them.
+const MAX_HANDSHAKES_PER_ADDRESS: usize = 24;
+const MAX_SESSIONS: usize = 96;
+/// Room for three batches with their files and extra connections, browsing, control messages and
+/// reachability checks.
+const MAX_PER_ADDRESS: usize = 48;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long a connection may sit between two requests.
@@ -60,10 +64,10 @@ struct PerAddress(Arc<Mutex<HashMap<IpAddr, usize>>>);
 struct Place(PerAddress, IpAddr);
 
 impl PerAddress {
-    fn take(&self, ip: IpAddr) -> Option<Place> {
+    fn take(&self, ip: IpAddr, most: usize) -> Option<Place> {
         let mut g = lock(&self.0);
         let n = g.entry(ip).or_default();
-        if *n >= MAX_PER_ADDRESS {
+        if *n >= most {
             return None;
         }
         *n += 1;
@@ -112,7 +116,7 @@ pub async fn serve(e: Arc<Engine>, listener: TcpListener) {
     };
     let handshakes = Arc::new(tokio::sync::Semaphore::new(MAX_HANDSHAKES));
     let sessions = Arc::new(tokio::sync::Semaphore::new(MAX_SESSIONS));
-    let places = PerAddress::default();
+    let (places, shakes) = (PerAddress::default(), PerAddress::default());
     let mut errors = 0;
     loop {
         let (tcp, addr) = match listener.accept().await {
@@ -133,9 +137,12 @@ pub async fn serve(e: Arc<Engine>, listener: TcpListener) {
             log::warn!("Rejected a connection that did not come over the cable: {addr}");
             continue;
         }
-        let Some(place) = places.take(addr.ip().to_canonical()) else { continue };
+        let shared = tcp.local_addr().is_ok_and(|l| crate::network::interface::is_connection_shared(l, addr));
+        let ip = addr.ip().to_canonical();
+        let Some(place) = places.take(ip, MAX_PER_ADDRESS) else { continue };
+        let Some(shake_place) = shakes.take(ip, MAX_HANDSHAKES_PER_ADDRESS) else { continue };
         let Ok(shaking) = handshakes.clone().try_acquire_owned() else { continue };
-        crate::protocol::tune_socket(&tcp);
+        let tcp = crate::protocol::wire(tcp);
         let (e, normal, pair, sessions) = (e.clone(), normal.clone(), pair.clone(), sessions.clone());
         tokio::spawn(async move {
             let _place = place;
@@ -150,17 +157,20 @@ pub async fn serve(e: Arc<Engine>, listener: TcpListener) {
                 Ok(Err(err)) => return log::info!("Handshake with {addr} failed: {err}"),
                 Err(_) => return,
             };
-            drop(shaking);
+            drop((shaking, shake_place));
             let certs = tls.get_ref().1.peer_certificates();
             let Some(fp) = certs.and_then(|c| c.first()).map(|c| sha256_hex(c)) else { return };
             if pairing {
+                if lock(&e.cfg).hidden() {
+                    return log::info!("Pairing with {addr} refused: this computer is hidden");
+                }
                 if let Err(err) = pairing::incoming(&e, &mut tls, fp).await {
                     log::info!("Pairing with {addr} ended: {err}");
                 }
                 return;
             }
             let Ok(_session) = sessions.try_acquire_owned() else { return };
-            if let Err(err) = session(&e, &mut tls, &fp).await {
+            if let Err(err) = session(&e, &mut tls, &fp, shared).await {
                 log::info!("Connection from {addr} ended: {err}");
             }
         });
@@ -175,10 +185,12 @@ struct Who {
     auto_accept: bool,
     allow_browse: bool,
     mark: bool,
+    /// Connected over Wi-Fi or a router.
+    shared: bool,
 }
 
 /// Answer requests until the other side hangs up.
-pub async fn session<S>(e: &Arc<Engine>, s: &mut S, fp: &str) -> Result<()>
+pub async fn session<S>(e: &Arc<Engine>, s: &mut S, fp: &str, shared: bool) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -198,17 +210,22 @@ where
                 auto_accept: c.auto_accept || d.auto_accept,
                 allow_browse: d.allow_browse,
                 mark: d.mark_downloads,
+                shared,
                 id,
                 fp: fp.to_lowercase(),
             }
         };
+        if e.barred(shared) {
+            return Ok(());
+        }
         match handle(e, s, &who, req).await {
             Ok(()) => {}
             Err(err) if err.is_link() => return Err(err),
             Err(err) => {
                 // Tell the other side why, then let it read that before the connection closes.
                 let frame = match &err {
-                    WireLinkError::StoppedByPeer { cancel } => ResponseFrame::Stopped { cancel: *cancel },
+                    WireLinkError::StoppedByPeer { cancel } => ResponseFrame::Stopped { cancel: *cancel, note: None },
+                    WireLinkError::OnHold(why) => ResponseFrame::Stopped { cancel: false, note: Some(why.clone()) },
                     other => ResponseFrame::Error { message: other.friendly() },
                 };
                 write_json_frame(s, &frame).await?;
@@ -277,7 +294,7 @@ where
             }
             ok("Done")
         }
-        RequestFrame::PushFileInit { relative_path, total_bytes, batch, transfer_id, modified_ms, unix_mode, proto } => {
+        RequestFrame::PushFileInit { relative_path, total_bytes, batch, transfer_id, modified_ms, unix_mode, proto, lanes } => {
             let file_id = transfer_id.unwrap_or_else(|| Uuid::new_v4().to_string());
             let info = batch.unwrap_or_else(|| BatchInfo {
                 id: file_id.clone(),
@@ -289,12 +306,13 @@ where
             let mut item = FileItem::new(relative_path, String::new(), total_bytes);
             item.id = file_id;
             item.modified_ms = modified_ms;
-            let r = receive(e, s, who, info, item, FileMeta { modified_ms, unix_mode }, proto).await;
+            let r = receive(e, s, who, info, item, FileMeta { modified_ms, unix_mode }, proto, lanes).await;
             match r {
                 // Releases before 0.3 only know "declined".
                 Ok(ResponseFrame::NoAnswer) if proto == 0 => ResponseFrame::Declined,
                 Ok(ResponseFrame::AlreadyHere) if proto == 0 => ResponseFrame::Skipped,
                 Err(WireLinkError::StoppedByPeer { .. }) if proto == 0 => ResponseFrame::Declined,
+                Err(WireLinkError::OnHold(why)) if proto == 0 => return Err(WireLinkError::Protocol(why)),
                 other => other?,
             }
         }
@@ -302,7 +320,7 @@ where
             let mut item = FileItem::new(relative_path, String::new(), 0);
             item.id = transfer_id;
             item.is_dir = true;
-            receive(e, s, who, batch, item, FileMeta::default(), 1).await?
+            receive(e, s, who, batch, item, FileMeta::default(), 1, false).await?
         }
         RequestFrame::SendText { text } => {
             if text.len() > MAX_TEXT_BYTES {
@@ -327,15 +345,45 @@ where
                 ResponseFrame::Declined
             }
         }
-        RequestFrame::PushDone { .. } => return Err(WireLinkError::Protocol("Unexpected message.".into())),
-        RequestFrame::PullFile { relative_path, offset, batch, transfer_id } => {
+        RequestFrame::Lane { token, number } => {
+            let job = e.lanes.join(&token, number, &who.fp).ok_or_else(|| WireLinkError::Protocol("That file is not being copied.".into()))?;
+            write_json_frame(s, &ok("Joined")).await?;
+            let over = || WireLinkError::Link("This connection is no longer needed.".into());
+            let job = tokio::time::timeout(REQUEST_TIMEOUT, job).await.map_err(|_| over())?.map_err(|_| over())?;
+            // Raw file data runs here, so no message can explain an error; the main one does that.
+            return job.run(s).await.map_err(|_| over());
+        }
+        RequestFrame::PushDone { .. } | RequestFrame::LanesOpen { .. } => return Err(WireLinkError::Protocol("Unexpected message.".into())),
+        RequestFrame::PullFile { relative_path, offset, batch, transfer_id, lanes } => {
             if !who.allow_browse {
                 return Err(private());
             }
-            return serve_pull(e, s, who, &shared, relative_path, offset, batch.zip(transfer_id)).await;
+            return serve_pull(e, s, who, &shared, relative_path, offset, batch.zip(transfer_id), lanes).await;
         }
     };
     write_json_frame(s, &reply).await
+}
+
+/// Wait until the other side says which extra connections joined, then put them to work.
+/// `split` makes our ends and one job for each connection.
+async fn start_lanes<S: AsyncRead + Unpin, L: Default>(
+    s: &mut S,
+    offer: Option<Offer>,
+    stop: &impl Fn() -> bool,
+    split: impl FnOnce(usize) -> (L, Vec<Job>),
+) -> Result<L> {
+    let Some(offer) = offer else { return Ok(L::default()) };
+    let RequestFrame::LanesOpen { numbers } = guarded(read_json_frame::<_, RequestFrame>(s, MAX_REQUEST), stop, REQUEST_TIMEOUT).await? else {
+        return Err(WireLinkError::Protocol("Unexpected message.".into()));
+    };
+    // One that joined but was given up over there is not named, and closes here.
+    let joined = offer.joined(&numbers).ok_or_else(|| WireLinkError::Link("An extra connection was lost.".into()))?;
+    let (ends, jobs) = split(joined.len());
+    for (to, job) in joined.into_iter().zip(jobs) {
+        // If it is gone by now, its end closes and the copy reports a lost connection.
+        let _ = to.send(job);
+    }
+    Ok(ends)
 }
 
 /// Ask the user, but stop asking when the other computer hangs up.
@@ -355,18 +403,19 @@ fn valid_id(id: &str) -> bool {
 }
 
 /// Take one file or folder of a send. Returns the final answer; errors are sent by the caller.
-async fn receive<S>(e: &Arc<Engine>, s: &mut S, who: &Who, mut info: BatchInfo, item: FileItem, meta: FileMeta, proto: u32) -> Result<ResponseFrame>
+#[allow(clippy::too_many_arguments)]
+async fn receive<S>(e: &Arc<Engine>, s: &mut S, who: &Who, mut info: BatchInfo, item: FileItem, meta: FileMeta, proto: u32, want_lanes: bool) -> Result<ResponseFrame>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     if !valid_id(&info.id) || !valid_id(&item.id) {
         return Err(WireLinkError::Protocol("Invalid transfer id.".into()));
     }
-    let (root, policy) = {
+    let (root, policy, here) = {
         let c = lock(&e.cfg);
-        (PathBuf::from(&c.download_dir), c.duplicate_policy)
+        (PathBuf::from(&c.download_dir), c.duplicate_policy, c.device_name.clone())
     };
-    let missing = |_| WireLinkError::Protocol("The download folder on the other computer is not available.".into());
+    let missing = |_| WireLinkError::OnHold(format!("The download folder on {here} is not available. Is its drive connected?"));
     std::fs::create_dir_all(&root).map_err(missing)?;
     let final_path = resolve_safe_path(&root, &item.rel)?;
     if final_path == root {
@@ -496,12 +545,16 @@ where
     let run = e.store.incoming_file(&id, &info, item, limited)?;
 
     let result = async {
-        check_free_space(&root, size - offset)?;
-        write_json_frame(s, &ResponseFrame::PushReady { resume_offset: offset }).await?;
-        let stop = || run.stopped();
+        if let Some(need) = lacks_space(&root, size - offset) {
+            return Err(WireLinkError::OnHold(need));
+        }
+        let offer = (want_lanes && size - offset >= LANES_FROM).then(|| e.lanes.offer(&who.fp));
+        write_json_frame(s, &ResponseFrame::PushReady { resume_offset: offset, lane_token: offer.as_ref().map(|o| o.token.clone()) }).await?;
+        let stop = || run.stopped() || e.barred(who.shared);
+        let extra = start_lanes(s, offer, &stop, |n| lanes::receiving(n, Span { start: offset, total: size })).await?;
         let hasher = hash_prefix_async(part.clone(), offset, &stop).await?;
         let mut last = offset;
-        let actual = recv_file(s, &part, offset, size, hasher, |n| {
+        let actual = recv_file(s, extra, &part, offset, size, hasher, |n| {
             e.store.progress(&id, &file_id, n, n - last);
             last = n;
         }, stop)
@@ -542,10 +595,18 @@ where
         Err(err) => {
             let why = run.file_stop();
             let stopped = matches!(err, WireLinkError::Cancelled);
+            // What to say here and what to say over there.
+            let hold = match &err {
+                _ if stopped || err.is_link() => None,
+                WireLinkError::OnHold(need) => Some((format!("Not enough free space: {need}. Free some space, then resume."), format!("Not enough free space on {here}: {need}."))),
+                _ if err.is_disk_full() => Some(("The disk is full. Free some space, then resume.".into(), format!("The disk of {here} is full. Free some space there, then resume."))),
+                _ if !root.is_dir() => Some(("The download folder is not available. Connect its drive, then resume.".into(), format!("The download folder on {here} is not available. Is its drive connected?"))),
+                _ => None,
+            };
             match why {
                 FILE_REPLACED => {} // the new connection keeps the card up to date
                 FILE_CANCELLED => e.store.file_failed(&id, &file_id, "Cancelled on the other computer.".into()),
-                _ if stopped || err.is_link() => e.store.edit_file(&id, &file_id, |f| f.state = FileState::Queued),
+                _ if stopped || err.is_link() || hold.is_some() => e.store.edit_file(&id, &file_id, |f| f.state = FileState::Queued),
                 _ => e.store.file_failed(&id, &file_id, err.friendly()),
             }
             drop(run);
@@ -561,8 +622,12 @@ where
             if !stopped && e.store.all_arrived(&id) || why == FILE_CANCELLED && e.store.all_arrived(&id) {
                 e.finished(&id);
             }
+            if let Some((mine, theirs)) = hold {
+                e.store.stop(&id, false, false, Some(mine));
+                return Err(WireLinkError::OnHold(theirs));
+            }
             Err(match err {
-                WireLinkError::Cancelled if why != 0 => WireLinkError::Link("This connection is no longer needed.".into()),
+                WireLinkError::Cancelled if why != 0 || e.barred(who.shared) => WireLinkError::Link("This connection is no longer needed.".into()),
                 WireLinkError::Cancelled => WireLinkError::StoppedByPeer { cancel: cancelled },
                 other => other,
             })
@@ -571,7 +636,8 @@ where
 }
 
 /// Send a file from the shared folder. Downloads by current versions show up as a card here.
-async fn serve_pull<S>(e: &Arc<Engine>, s: &mut S, who: &Who, shared: &Path, rel: String, offset: u64, batch: Option<(BatchInfo, String)>) -> Result<()>
+#[allow(clippy::too_many_arguments)]
+async fn serve_pull<S>(e: &Arc<Engine>, s: &mut S, who: &Who, shared: &Path, rel: String, offset: u64, batch: Option<(BatchInfo, String)>, want_lanes: bool) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -596,19 +662,22 @@ where
         card = Some((id, file_id, run));
     }
     // Removing the computer or no longer sharing the folder ends a running download too.
-    let stop = || card.as_ref().is_some_and(|(_, _, run)| run.stopped()) || !e.shares_with(&who.fp);
+    let stop = || card.as_ref().is_some_and(|(_, _, run)| run.stopped()) || !e.shares_with(&who.fp) || e.barred(who.shared);
     let r = async {
+        let offer = (want_lanes && total - start >= LANES_FROM).then(|| e.lanes.offer(&who.fp));
         let ready = ResponseFrame::PullReady {
             file_name: path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
             total_bytes: total,
             start_offset: start,
             modified_ms: meta.modified_ms,
             unix_mode: meta.unix_mode,
+            lane_token: offer.as_ref().map(|o| o.token.clone()),
         };
         write_json_frame(s, &ready).await?;
+        let extra = start_lanes(s, offer, &stop, |n| lanes::sending(n, Span { start, total })).await?;
         let hasher = hash_prefix_async(path.clone(), start, &stop).await?;
         let mut last = start;
-        let hex = send_file(s, &path, start, total, hasher, |n| {
+        let hex = send_file(s, extra, &path, start, total, hasher, |n| {
             if let Some((id, file, _)) = &card {
                 e.store.progress(id, file, n, n - last);
             }

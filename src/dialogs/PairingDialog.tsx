@@ -1,10 +1,10 @@
 import { api } from "../api";
 import { Loader } from "../components/Logo";
-import { Button, Dialog } from "../components/ui";
+import { Button, Dialog, Toggle } from "../components/ui";
 import { useApp } from "../state";
 
 export function PairingDialog() {
-  const { pairing: p, closePairing, fail, settings, setTarget } = useApp();
+  const { pairing: p, closePairing, fail, settings, setTarget, devices, setDevices } = useApp();
   if (!p) return null;
   const answer = (ok: boolean) => api.respondPairing(p.session_id, ok).catch(fail);
   const giveUp = () => { void answer(false); closePairing(); };
@@ -17,7 +17,17 @@ export function PairingDialog() {
     };
     return (
       <Dialog key="end" title={ok ? `Paired with ${p.peer_name}` : "Not paired"} onClose={done} actions={<Button data-autofocus kind="primary" onClick={done}>Done</Button>}>
-        <p>{ok ? "You can send files both ways now. The computers find each other by themselves whenever the cable is connected." : p.message ?? "Pairing was stopped. Nothing was changed."}</p>
+        <p>{ok ? "You can send files both ways now. The computers find each other by themselves whenever they are connected." : p.message ?? "Pairing was stopped. Nothing was changed."}</p>
+        {ok && !settings.auto_accept && (
+          <div className="group">
+            <Toggle
+              label="This is my own computer"
+              hint="Its files arrive without asking. Set this on both computers. You can change it later under Computers."
+              on={devices.find((d) => d.device_id === p.device_id)?.auto_accept ?? false}
+              onChange={(v) => api.updateDevice(p.device_id, { auto_accept: v }).then(setDevices, fail)}
+            />
+          </div>
+        )}
       </Dialog>
     );
   }

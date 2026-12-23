@@ -78,7 +78,7 @@ pub fn quit(app: &AppHandle) {
     }
     let handle = app.clone();
     app.dialog()
-        .message("A transfer is still running. If you quit now it stops, and you can resume it the next time you open WireLink.")
+        .message("A transfer is still running. If you quit now it stops. Transfers that this computer started go on by themselves the next time you open WireLink.")
         .title("Quit WireLink?")
         .kind(MessageDialogKind::Warning)
         .buttons(MessageDialogButtons::OkCancelCustom("Quit".into(), "Keep running".into()))
@@ -118,14 +118,23 @@ pub fn on_close(app: &AppHandle) -> bool {
 
 pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
     let open = MenuItem::with_id(app, "open", "Open WireLink", true, None::<&str>)?;
+    let files = MenuItem::with_id(app, "files", "Send files...", true, None::<&str>)?;
+    let folder = MenuItem::with_id(app, "folder", "Send a folder...", true, None::<&str>)?;
     let exit = MenuItem::with_id(app, "quit", "Quit WireLink", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&open, &exit])?;
+    let menu = Menu::with_items(app, &[&open, &files, &folder, &exit])?;
     let mut builder = TrayIconBuilder::with_id("main")
         .tooltip("WireLink")
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id.as_ref() {
             "open" => show_main_window(app),
+            "files" => app.dialog().file().set_title("Choose files to send").pick_files(|p| {
+                let paths = p.into_iter().flatten().filter_map(|f| f.into_path().ok());
+                crate::outbox::note(&paths.collect::<Vec<_>>());
+            }),
+            "folder" => app.dialog().file().set_title("Choose a folder to send").pick_folder(|p| {
+                crate::outbox::note(&p.and_then(|f| f.into_path().ok()).into_iter().collect::<Vec<_>>());
+            }),
             "quit" => quit(app),
             _ => {}
         })
@@ -164,6 +173,10 @@ impl Watcher {
             if before == Some(b.state) || before.is_some_and(BatchState::is_finished) && b.state.is_finished() {
                 continue;
             }
+            // What was already paused at the start is no news.
+            if before.is_none() && b.state == BatchState::Paused {
+                continue;
+            }
             if let Some((title, body)) = message(b) {
                 notify(app, title, &body);
             }
@@ -192,6 +205,8 @@ fn message(b: &BatchView) -> Option<(&'static str, String)> {
         BatchState::Partial => ("Some files were not copied", format!("{what}. Open WireLink to see which ones.")),
         BatchState::Declined => ("Not accepted", format!("{} did not accept {what}.", b.peer_name)),
         BatchState::Failed => ("Transfer failed", format!("{what}. {}", b.note.clone().unwrap_or_default())),
+        // Paused by itself, e.g. because a disk is full. A person's pause has no note.
+        BatchState::Paused => ("Transfer paused", format!("{what}. {}", b.note.clone()?)),
         _ => return None,
     })
 }

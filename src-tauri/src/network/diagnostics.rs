@@ -1,7 +1,7 @@
 //! What the app tells the user about the state of the cable. The wording is for ordinary
 //! people, so it names things they can see and do, and only for the system they use.
 
-use crate::network::interface::{scan_cable_interfaces, CableInterface, CableKind};
+use crate::network::interface::{is_wireless, scan_cable_interfaces, CableInterface, CableKind};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -10,6 +10,8 @@ pub enum DiagnosticStatus {
     Ready,
     WaitingForIp,
     NoCableDetected,
+    /// Wireless mode without any network.
+    NoNetwork,
     /// Every cable found leads to a router, none to another computer.
     RouterOnly,
     /// Other computers cannot send to this one because the port could not be opened.
@@ -32,10 +34,10 @@ pub struct DiagnosticReport {
 ///
 /// This may scan the adapters, so call it from a blocking thread.
 pub fn build_diagnostics(listener_error: Option<String>) -> DiagnosticReport {
-    report(scan_cable_interfaces(), listener_error, std::env::consts::OS)
+    report(scan_cable_interfaces(), listener_error, std::env::consts::OS, is_wireless())
 }
 
-fn report(ifaces: Vec<CableInterface>, listener_error: Option<String>, os: &str) -> DiagnosticReport {
+fn report(ifaces: Vec<CableInterface>, listener_error: Option<String>, os: &str, wireless: bool) -> DiagnosticReport {
     let best = ifaces.iter().find(|i| i.eligible_for_binding);
     let has_cable_link = best.is_some();
 
@@ -54,12 +56,23 @@ fn report(ifaces: Vec<CableInterface>, listener_error: Option<String>, os: &str)
             CableKind::DirectEthernet => "Ethernet",
             CableKind::UsbEthernetAdapter => "USB network adapter",
             CableKind::UnknownWired => "wired connection",
+            CableKind::HomeNetwork => "network cable to the router",
+            CableKind::Wifi => "Wi-Fi",
         };
         let mut tips = Vec::new();
         if os == "macos" {
             tips.push("If the other computer does not appear, open System Settings > Privacy & Security > Local Network and turn on WireLink.".to_string());
         }
-        (DiagnosticStatus::Ready, format!("Cable ready: {label}"), tips)
+        (DiagnosticStatus::Ready, if best.kind.is_shared() { format!("Network ready: {label}") } else { format!("Cable ready: {label}") }, tips)
+    } else if wireless {
+        (
+            DiagnosticStatus::NoNetwork,
+            "This computer is not on a network".to_string(),
+            vec![
+                "Connect both computers to the same Wi-Fi or router.".to_string(),
+                "No router? Turn on the mobile hotspot on one computer and connect the other one to it.".to_string(),
+            ],
+        )
     } else if ifaces.is_empty() {
         (
             DiagnosticStatus::NoCableDetected,
@@ -141,7 +154,7 @@ mod tests {
 
     #[test]
     fn status_matches_the_adapters() {
-        let status = |l: Vec<CableInterface>| report(l, None, "windows").status;
+        let status = |l: Vec<CableInterface>| report(l, None, "windows", false).status;
         assert_eq!(status(vec![]), DiagnosticStatus::NoCableDetected);
         assert_eq!(status(vec![iface(false, true)]), DiagnosticStatus::RouterOnly);
         assert_eq!(status(vec![iface(false, true), iface(false, false)]), DiagnosticStatus::WaitingForIp);
@@ -150,7 +163,7 @@ mod tests {
 
     #[test]
     fn a_closed_port_is_reported_even_with_a_working_cable() {
-        let r = report(vec![iface(true, false)], Some("port 54321 is in use".into()), "windows");
+        let r = report(vec![iface(true, false)], Some("port 54321 is in use".into()), "windows", false);
         assert_eq!(r.status, DiagnosticStatus::ListenerFailed);
         assert!(r.has_cable_link);
         assert!(r.recommendations.iter().any(|t| t.contains("port 54321 is in use")));
@@ -164,8 +177,8 @@ mod tests {
     fn wording_is_plain_and_only_about_this_system() {
         let cases = || [vec![], vec![iface(false, true)], vec![iface(false, false)], vec![iface(true, false)]];
         for os in ["windows", "macos", "linux"] {
-            for ifaces in cases() {
-                let r = report(ifaces, None, os);
+            for (ifaces, wireless) in cases().into_iter().zip([true, false, false, false]).chain([(vec![], false)]) {
+                let r = report(ifaces, None, os, wireless);
                 let text = format!("{} {}", r.headline, r.recommendations.join(" "));
                 for jargon in ["MTU", "APIPA", "169.254", "link-local", "sudo", "dministrator", "root "] {
                     assert!(!text.contains(jargon), "{os}: {jargon} in {text}");

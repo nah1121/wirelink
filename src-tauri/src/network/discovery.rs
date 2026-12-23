@@ -1,11 +1,11 @@
-use crate::config::{DEFAULT_DISCOVERY_PORT, DISCOVERY_MULTICAST_V4};
+use crate::config::{lock, DEFAULT_DISCOVERY_PORT, DISCOVERY_MULTICAST_V4};
 use crate::network::interface::{
-    is_ipv4_link_local, same_subnet_v4, scan_cable_interfaces, CableInterface, CableKind,
+    is_ipv4_link_local, is_wireless, same_subnet_v4, scan_cable_interfaces, CableInterface, CableKind,
 };
 use serde::{Deserialize, Serialize};
 use socket2::{Domain, Protocol, Socket, Type};
 use std::collections::{HashMap, HashSet};
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::net::UdpSocket;
@@ -21,11 +21,22 @@ const MAX_NAME_CHARS: usize = 64;
 const PEER_EXPIRY_SECS: u64 = 15;
 /// An address not heard from for this long (three beacons) may be replaced by another one.
 const ADDRESS_STALE_SECS: u64 = 6;
-/// How long an address that could not be reached is passed over in favour of another.
+/// How long an address that could not be reached is passed over in favour of another. Doubles each
+/// time, up to the maximum.
 const FAILED_ADDRESS_SECS: u64 = 60;
+const FAILED_ADDRESS_MAX_SECS: u64 = 600;
+/// How long announcements from the address of an impostor are ignored.
+const IMPOSTOR_SECS: u64 = 600;
 /// Multicast membership is renewed every this many ticks (30 s): the system silently drops
 /// it when an adapter is re-plugged or the computer sleeps.
 const REJOIN_EVERY_TICKS: u32 = 15;
+/// While nobody is found on a shared network, every address of it is asked this often (30 s).
+/// Many routers drop the announcements that everybody is supposed to hear.
+const SWEEP_EVERY_TICKS: u32 = 15;
+/// Answers sent per tick, so nobody can make this computer busy by asking.
+const MAX_ANSWERS_PER_TICK: usize = 32;
+/// Shown for a computer that sends no name.
+pub const NO_NAME: &str = "Unnamed computer";
 /// Receive errors in a row after which the listening socket is recreated.
 const MAX_RECEIVE_ERRORS: u32 = 5;
 
@@ -39,6 +50,33 @@ pub struct DiscoveryBeacon {
     /// Protocol version. Older versions do not send it (0).
     #[serde(default)]
     pub proto: u32,
+    /// Please answer directly to the address this came from.
+    #[serde(default)]
+    pub ask: bool,
+    /// Only for computers that are already paired; others leave it out of their list. The name is
+    /// not sent then.
+    #[serde(default)]
+    pub hidden: bool,
+}
+
+impl DiscoveryBeacon {
+    fn bytes(&self, ask: bool) -> Vec<u8> {
+        let mut b = Self { ask, ..self.clone() };
+        if b.hidden {
+            b.device_name.clear();
+        }
+        serde_json::to_vec(&b).unwrap_or_default()
+    }
+}
+
+/// What the rest of the app tells discovery, and the answer to a typed address.
+#[derive(Default)]
+pub struct Hints {
+    /// Addresses somebody typed in, with the name of the computer that answered there.
+    pub typed: HashMap<Ipv4Addr, Option<String>>,
+    /// (device id, address) pairs where another computer answered, and when. Announcements are not
+    /// signed, so anybody on the network can repeat one of a paired computer.
+    pub impostors: HashMap<(String, String), u64>,
 }
 
 /// Result of the background TCP probe to a discovered peer.
@@ -194,7 +232,7 @@ fn parse_beacon(raw: &[u8]) -> Option<DiscoveryBeacon> {
     b.fingerprint_sha256.make_ascii_lowercase();
     b.device_name = clean_text(&b.device_name, MAX_NAME_CHARS);
     if b.device_name.is_empty() {
-        b.device_name = "Unnamed computer".into();
+        b.device_name = NO_NAME.into();
     }
     b.os = clean_text(&b.os, 16);
     Some(b)
@@ -231,23 +269,31 @@ pub(crate) fn peer_list(map: &HashMap<String, PeerInfo>) -> Vec<PeerInfo> {
 /// Decides what a beacon may change in the peer list.
 #[derive(Default)]
 struct PeerTracker {
-    /// (device id, address) pairs that could not be reached, and when that was noticed.
-    failed: HashMap<(String, String), u64>,
+    /// (device id, address) pairs that could not be reached, when that was noticed and how often.
+    failed: HashMap<(String, String), (u64, u32)>,
 }
 
 impl PeerTracker {
-    /// Apply one beacon. `pin` is the fingerprint this device id was paired with, if any.
+    /// Apply one beacon. `pin` is the fingerprint this device id was paired with, if any. `asked`:
+    /// somebody typed in this address, so a full list does not keep it out.
     /// Returns whether anything shown to the user changed.
     fn apply(
         &mut self,
         map: &mut HashMap<String, PeerInfo>,
         mut new: PeerInfo,
         pin: Option<&str>,
+        asked: bool,
     ) -> bool {
         let now = new.last_seen_epoch;
         let matches_pin = |fp: &str| pin.is_some_and(|p| p.eq_ignore_ascii_case(fp));
         new.trusted = matches_pin(&new.fingerprint_sha256);
         new.identity_changed = pin.is_some() && !new.trusted;
+
+        if new.trusted && new.device_name == NO_NAME {
+            if let Some(old) = map.get(&new.device_id) {
+                new.device_name.clone_from(&old.device_name);
+            }
+        }
 
         if let Some(old) = map.get(&new.device_id) {
             let same_identity =
@@ -273,8 +319,7 @@ impl PeerTracker {
 
         if !new.trusted {
             let others = || map.values().filter(|p| !p.trusted && p.device_id != new.device_id);
-            if others().filter(|p| p.interface_name == new.interface_name).count()
-                >= MAX_UNTRUSTED_PER_INTERFACE
+            if !asked && others().filter(|p| p.interface_name == new.interface_name).count() >= MAX_UNTRUSTED_PER_INTERFACE
                 || others().filter(|p| p.ip == new.ip).count() >= MAX_UNTRUSTED_PER_ADDRESS
             {
                 return false;
@@ -296,16 +341,23 @@ impl PeerTracker {
         if now.saturating_sub(old.last_seen_epoch) > ADDRESS_STALE_SECS {
             return true;
         }
+        let key = |ip: &str| (new.device_id.clone(), ip.to_string());
+        let (was, is) = (old.cable_kind.rank(), new.cable_kind.rank());
+        // A cable was plugged in while the computers were talking over Wi-Fi.
+        if is < was {
+            return !self.recently_failed(&key(&new.ip), now);
+        }
         match old.reachability {
             Reachability::Reachable => false,
+            Reachability::Unknown if is > was => false,
             // Not tried yet: prefer IPv6 link-local, which needs no address setup.
             Reachability::Unknown => new.ip.contains(':') && !old.ip.contains(':'),
             Reachability::Refused | Reachability::TimedOut | Reachability::Unreachable => {
-                let key = |ip: &str| (new.device_id.clone(), ip.to_string());
                 if self.recently_failed(&key(&new.ip), now) {
                     return false;
                 }
-                self.failed.insert(key(&old.ip), now);
+                let times = self.failed.get(&key(&old.ip)).map_or(0, |f| f.1);
+                self.failed.insert(key(&old.ip), (now, times + 1));
                 true
             }
         }
@@ -314,7 +366,7 @@ impl PeerTracker {
     fn recently_failed(&self, key: &(String, String), now: u64) -> bool {
         self.failed
             .get(key)
-            .is_some_and(|at| now.saturating_sub(*at) <= FAILED_ADDRESS_SECS)
+            .is_some_and(|(at, times)| now.saturating_sub(*at) <= (FAILED_ADDRESS_SECS << (times - 1).min(8)).min(FAILED_ADDRESS_MAX_SECS))
     }
 
     /// Drop computers that went quiet and re-check trust, so pairing and unpairing show up
@@ -325,9 +377,10 @@ impl PeerTracker {
         pins: &HashMap<String, Option<String>>,
         now: u64,
     ) -> bool {
-        self.failed.retain(|_, at| now.saturating_sub(*at) <= FAILED_ADDRESS_SECS);
+        self.failed.retain(|_, (at, _)| now.saturating_sub(*at) <= 2 * FAILED_ADDRESS_MAX_SECS);
         let before = map.len();
-        map.retain(|_, p| now.saturating_sub(p.last_seen_epoch) <= PEER_EXPIRY_SECS);
+        let wireless = is_wireless();
+        map.retain(|_, p| now.saturating_sub(p.last_seen_epoch) <= PEER_EXPIRY_SECS && (wireless || !p.cable_kind.is_shared()));
         let mut changed = map.len() != before;
         for (id, p) in map.iter_mut() {
             let Some(pin) = pins.get(id) else { continue };
@@ -430,9 +483,35 @@ impl<K: Copy + Eq + std::hash::Hash> Listener<K> {
     }
 }
 
+/// The other addresses of a network, at most the 254 around our own.
+fn neighbours(ip: Ipv4Addr, mask: Ipv4Addr) -> Vec<IpAddr> {
+    let (ip, mask) = (u32::from(ip), u32::from(mask) | 0xffff_ff00);
+    let (first, last) = (ip & mask, ip | !mask);
+    (first.saturating_add(1)..last).filter(|&a| a != ip).map(|a| IpAddr::V4(a.into())).collect()
+}
+
+/// Send one beacon straight to some addresses. Wi-Fi repeats these until they arrive, unlike
+/// announcements to everybody.
+async fn send_direct(beacon: &DiscoveryBeacon, ask: bool, iface: &CableInterface, to: &[IpAddr]) {
+    let v4 = iface.ip.parse().ok().and_then(|ip| bind_sender(ip).ok());
+    let v6 = v6_local_addr(iface).and_then(|ip| bind_sender_v6(ip, iface.if_index).ok());
+    let payload = beacon.bytes(ask);
+    for (n, ip) in to.iter().enumerate() {
+        let _ = match (ip, &v4, &v6) {
+            (IpAddr::V4(ip), Some(s), _) => s.send_to(&payload, SocketAddrV4::new(*ip, DEFAULT_DISCOVERY_PORT)).await,
+            (IpAddr::V6(ip), _, Some(s)) => s.send_to(&payload, SocketAddrV6::new(*ip, DEFAULT_DISCOVERY_PORT, 0, iface.if_index)).await,
+            _ => continue,
+        };
+        if n % 32 == 31 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+}
+
 /// Send one beacon out of every cable adapter, over IPv6 and IPv4.
-async fn send_beacons(payload: &[u8], eligible: &[CableInterface], mcast: Ipv4Addr) {
+async fn send_beacons(beacon: &DiscoveryBeacon, ask: bool, eligible: &[CableInterface], mcast: Ipv4Addr) {
     let v4 = |ip| SocketAddr::V4(SocketAddrV4::new(ip, DEFAULT_DISCOVERY_PORT));
+    let payload = &beacon.bytes(ask);
     for i in eligible {
         if let Some(local6) = v6_local_addr(i) {
             if let Ok(sock) = bind_sender_v6(local6, i.if_index) {
@@ -476,6 +555,7 @@ pub async fn run_discovery_loop<F>(
     beacon: Arc<dyn Fn() -> DiscoveryBeacon + Send + Sync>,
     peers: Arc<Mutex<HashMap<String, PeerInfo>>>,
     trusted_fingerprint: Arc<dyn Fn(&str) -> Option<String> + Send + Sync>,
+    hints: Arc<Mutex<Hints>>,
     on_update: F,
 ) where
     F: Fn(Vec<PeerInfo>) + Send + Sync + 'static,
@@ -497,6 +577,8 @@ pub async fn run_discovery_loop<F>(
     let mut eligible: Vec<CableInterface> = Vec::new();
     let mut tracker = PeerTracker::default();
     let mut own_id = beacon().device_id;
+    let mut answered: HashSet<IpAddr> = HashSet::new();
+    let mut networks: HashSet<String> = HashSet::new();
 
     loop {
         let event = tokio::select! {
@@ -507,7 +589,7 @@ pub async fn run_discovery_loop<F>(
         };
 
         // A packet that passed the cable check, ready to be applied to the list.
-        let heard: Option<PeerInfo> = match event {
+        let heard: Option<(PeerInfo, bool)> = match event {
             Event::Flush => {
                 dirty = false;
                 let list = peers.lock().map(|m| peer_list(&m)).ok();
@@ -550,8 +632,38 @@ pub async fn run_discovery_loop<F>(
                 let mut mine = beacon();
                 mine.device_name = clean_text(&mine.device_name, MAX_NAME_CHARS);
                 own_id = mine.device_id.clone();
-                let payload = serde_json::to_vec(&mine).unwrap_or_default();
-                send_beacons(&payload, &eligible, mcast).await;
+                answered.clear();
+                // A new network: ask right away, so the others show up at once.
+                let now_on: HashSet<String> = eligible.iter().map(|i| format!("{} {}", i.name, i.ip)).collect();
+                let arrived = now_on.difference(&networks).next().is_some();
+                networks = now_on;
+                send_beacons(&mine, arrived, &eligible, mcast).await;
+
+                let known: Vec<(String, IpAddr)> = peers
+                    .lock()
+                    .map(|m| m.values().filter_map(|p| Some((p.interface_name.clone(), p.ip.split('%').next()?.parse().ok()?))).collect())
+                    .unwrap_or_default();
+                let wanted: Vec<Ipv4Addr> = {
+                    let mut h = lock(&hints);
+                    let now = now_epoch();
+                    h.impostors.retain(|_, at| now.saturating_sub(*at) <= IMPOSTOR_SECS);
+                    h.typed.iter().filter(|(_, name)| name.is_none()).map(|(ip, _)| *ip).collect()
+                };
+                let sweep = arrived || ticks % SWEEP_EVERY_TICKS == 0;
+                for i in &eligible {
+                    let (Ok(ip), Ok(mask)) = (i.ip.parse::<Ipv4Addr>(), i.netmask.parse::<Ipv4Addr>()) else { continue };
+                    let typed: Vec<_> = wanted.iter().filter(|w| same_subnet_v4(ip, **w, mask)).map(|w| IpAddr::V4(*w)).collect();
+                    send_direct(&mine, true, i, &typed).await;
+                    if !i.kind.is_shared() {
+                        continue;
+                    }
+                    let here: Vec<_> = known.iter().filter(|(n, _)| *n == i.name).map(|(_, ip)| *ip).collect();
+                    send_direct(&mine, false, i, &here).await;
+                    if sweep && here.is_empty() {
+                        let (mine, i) = (mine.clone(), i.clone());
+                        tokio::spawn(async move { send_direct(&mine, true, &i, &neighbours(ip, mask)).await });
+                    }
+                }
 
                 let ids: Vec<String> =
                     peers.lock().map(|m| m.keys().cloned().collect()).unwrap_or_default();
@@ -571,7 +683,13 @@ pub async fn run_discovery_loop<F>(
                 let SocketAddr::V4(src) = src else { return None };
                 // Cable-only: drop anything not arriving from a cable subnet.
                 let iface = interface_for_source(*src.ip(), &eligible)?;
-                Some(peer_from_beacon(parse_beacon(&buf4[..n])?, src.ip().to_string(), iface))
+                let b = parse_beacon(&buf4[..n])?;
+                if b.ask && b.device_id != own_id && answered.len() < MAX_ANSWERS_PER_TICK && answered.insert((*src.ip()).into()) {
+                    let (mine, iface, to) = (beacon(), iface.clone(), (*src.ip()).into());
+                    tokio::spawn(async move { send_direct(&mine, false, &iface, &[to]).await });
+                }
+                let hidden = b.hidden;
+                Some((peer_from_beacon(b, src.ip().to_string(), iface), hidden))
             }),
             Event::Packet6(r) => listener6.note_result(r).and_then(|(n, src)| {
                 let SocketAddr::V6(src) = src else { return None };
@@ -586,14 +704,31 @@ pub async fn run_discovery_loop<F>(
                     return None; // our own packet
                 }
                 let ip = format!("{}%{}", src.ip(), src.scope_id());
-                Some(peer_from_beacon(parse_beacon(&buf6[..n])?, ip, iface))
+                let b = parse_beacon(&buf6[..n])?;
+                if b.ask && b.device_id != own_id && answered.len() < MAX_ANSWERS_PER_TICK && answered.insert((*src.ip()).into()) {
+                    let (mine, iface, to) = (beacon(), iface.clone(), (*src.ip()).into());
+                    tokio::spawn(async move { send_direct(&mine, false, &iface, &[to]).await });
+                }
+                let hidden = b.hidden;
+                Some((peer_from_beacon(b, ip, iface), hidden))
             }),
         };
 
-        if let Some(info) = heard.filter(|p| p.device_id != own_id) {
+        if let Some((info, hidden)) = heard.filter(|(p, _)| p.device_id != own_id) {
             let pin = trusted_fingerprint(&info.device_id);
+            if hidden && !pin.as_deref().is_some_and(|p| p.eq_ignore_ascii_case(&info.fingerprint_sha256)) {
+                continue;
+            }
+            let asked = {
+                let mut h = lock(&hints);
+                if h.impostors.contains_key(&(info.device_id.clone(), info.ip.clone())) {
+                    continue;
+                }
+                let typed = info.ip.parse().ok().and_then(|ip: Ipv4Addr| h.typed.get_mut(&ip));
+                typed.map(|name| *name = Some(info.device_name.clone())).is_some()
+            };
             if let Ok(mut map) = peers.lock() {
-                dirty |= tracker.apply(&mut map, info, pin.as_deref());
+                dirty |= tracker.apply(&mut map, info, pin.as_deref(), asked);
             }
         }
     }
@@ -681,10 +816,10 @@ mod tests {
     fn spoofed_beacon_never_replaces_the_paired_computer() {
         let (mut t, mut map) = (PeerTracker::default(), HashMap::new());
         let pin = REAL.to_uppercase(); // comparison ignores case
-        assert!(t.apply(&mut map, peer("pc", REAL, "169.254.1.1", 100), Some(&pin)));
+        assert!(t.apply(&mut map, peer("pc", REAL, "169.254.1.1", 100), Some(&pin), false));
         assert!(map["pc"].trusted);
         for at in [101, 112, 200] {
-            assert!(!t.apply(&mut map, peer("pc", FAKE, "fe80::bad%5", at), Some(&pin)));
+            assert!(!t.apply(&mut map, peer("pc", FAKE, "fe80::bad%5", at), Some(&pin), false));
         }
         assert_eq!(map["pc"].ip, "169.254.1.1");
         assert_eq!(map["pc"].last_seen_epoch, 100);
@@ -694,9 +829,9 @@ mod tests {
     #[test]
     fn changed_identity_is_flagged_until_the_real_computer_returns() {
         let (mut t, mut map) = (PeerTracker::default(), HashMap::new());
-        assert!(t.apply(&mut map, peer("pc", FAKE, "169.254.6.6", 100), Some(REAL)));
+        assert!(t.apply(&mut map, peer("pc", FAKE, "169.254.6.6", 100), Some(REAL), false));
         assert!(!map["pc"].trusted && map["pc"].identity_changed);
-        assert!(t.apply(&mut map, peer("pc", REAL, "169.254.1.1", 101), Some(REAL)));
+        assert!(t.apply(&mut map, peer("pc", REAL, "169.254.1.1", 101), Some(REAL), false));
         assert!(map["pc"].trusted && !map["pc"].identity_changed);
         assert_eq!(map["pc"].ip, "169.254.1.1");
     }
@@ -704,54 +839,56 @@ mod tests {
     #[test]
     fn an_unpaired_entry_is_not_swapped_during_pairing() {
         let (mut t, mut map) = (PeerTracker::default(), HashMap::new());
-        t.apply(&mut map, peer("pc", REAL, "169.254.1.1", 100), None);
-        assert!(!t.apply(&mut map, peer("pc", FAKE, "169.254.6.6", 101), None));
+        t.apply(&mut map, peer("pc", REAL, "169.254.1.1", 100), None, false);
+        assert!(!t.apply(&mut map, peer("pc", FAKE, "169.254.6.6", 101), None, false));
         assert_eq!(map["pc"].fingerprint_sha256, REAL);
         // Once the first one is gone (e.g. reinstalled), the other is accepted.
-        assert!(t.apply(&mut map, peer("pc", FAKE, "169.254.6.6", 130), None));
+        assert!(t.apply(&mut map, peer("pc", FAKE, "169.254.6.6", 130), None, false));
     }
 
     #[test]
     fn flood_is_capped_and_does_not_affect_paired_computers() {
         let (mut t, mut map) = (PeerTracker::default(), HashMap::new());
-        t.apply(&mut map, peer("friend", REAL, "169.254.1.1", 100), Some(REAL));
+        t.apply(&mut map, peer("friend", REAL, "169.254.1.1", 100), Some(REAL), false);
         for n in 0..5000 {
             let ip = format!("169.254.{}.{}", 2 + n / 250, n % 250);
-            t.apply(&mut map, peer(&format!("x{n}"), FAKE, &ip, 100), None);
+            t.apply(&mut map, peer(&format!("x{n}"), FAKE, &ip, 100), None, false);
         }
         assert_eq!(map.len(), 1 + MAX_UNTRUSTED_PER_INTERFACE);
         assert!(map["friend"].trusted);
         // A paired computer is always added, however full the list is.
-        assert!(t.apply(&mut map, peer("late", REAL, "169.254.1.2", 101), Some(REAL)));
+        assert!(t.apply(&mut map, peer("late", REAL, "169.254.1.2", 101), Some(REAL), false));
+        // So is one whose address somebody typed in.
+        assert!(t.apply(&mut map, peer("typed", FAKE, "169.254.1.3", 101), None, true));
         // Another cable has its own allowance.
         let mut other = peer("other", FAKE, "192.168.50.2", 101);
         other.interface_name = "Ethernet 6".into();
-        assert!(t.apply(&mut map, other, None));
+        assert!(t.apply(&mut map, other, None, false));
     }
 
     #[test]
     fn one_address_cannot_fill_the_list() {
         let (mut t, mut map) = (PeerTracker::default(), HashMap::new());
         for n in 0..50 {
-            t.apply(&mut map, peer(&format!("x{n}"), FAKE, "169.254.6.6", 100), None);
+            t.apply(&mut map, peer(&format!("x{n}"), FAKE, "169.254.6.6", 100), None, false);
         }
         assert_eq!(map.len(), MAX_UNTRUSTED_PER_ADDRESS);
-        assert!(t.apply(&mut map, peer("new", REAL, "169.254.1.1", 100), None));
+        assert!(t.apply(&mut map, peer("new", REAL, "169.254.1.1", 100), None, false));
     }
 
     #[test]
     fn only_visible_changes_are_reported() {
         let (mut t, mut map) = (PeerTracker::default(), HashMap::new());
-        assert!(t.apply(&mut map, peer("pc", REAL, "169.254.1.1", 100), Some(REAL)));
+        assert!(t.apply(&mut map, peer("pc", REAL, "169.254.1.1", 100), Some(REAL), false));
         map.get_mut("pc").unwrap().reachability = Reachability::Reachable;
-        assert!(!t.apply(&mut map, peer("pc", REAL, "169.254.1.1", 102), Some(REAL)));
+        assert!(!t.apply(&mut map, peer("pc", REAL, "169.254.1.1", 102), Some(REAL), false));
         assert_eq!(map["pc"].last_seen_epoch, 102);
         assert_eq!(map["pc"].reachability, Reachability::Reachable);
         let mut renamed = peer("pc", REAL, "169.254.1.1", 104);
         renamed.device_name = "New name".into();
-        assert!(t.apply(&mut map, renamed.clone(), Some(REAL)));
+        assert!(t.apply(&mut map, renamed.clone(), Some(REAL), false));
         renamed.port = 54400;
-        assert!(t.apply(&mut map, renamed, Some(REAL)));
+        assert!(t.apply(&mut map, renamed, Some(REAL), false));
         assert_eq!(map["pc"].reachability, Reachability::Unknown);
     }
 
@@ -760,28 +897,70 @@ mod tests {
         let (mut t, mut map) = (PeerTracker::default(), HashMap::new());
         let v4 = |at| peer("pc", REAL, "169.254.1.1", at);
         let v6 = |at| peer("pc", REAL, "fe80::1%21", at);
-        t.apply(&mut map, v4(100), Some(REAL));
+        t.apply(&mut map, v4(100), Some(REAL), false);
         // Not tried yet: IPv6 is preferred, and not given up again for IPv4.
-        assert!(t.apply(&mut map, v6(100), Some(REAL)));
-        assert!(!t.apply(&mut map, v4(102), Some(REAL)));
+        assert!(t.apply(&mut map, v6(100), Some(REAL), false));
+        assert!(!t.apply(&mut map, v4(102), Some(REAL), false));
         // IPv6 fails: try IPv4.
         map.get_mut("pc").unwrap().reachability = Reachability::TimedOut;
-        assert!(t.apply(&mut map, v4(103), Some(REAL)));
+        assert!(t.apply(&mut map, v4(103), Some(REAL), false));
         // IPv4 fails too: do not bounce back.
         map.get_mut("pc").unwrap().reachability = Reachability::TimedOut;
-        assert!(!t.apply(&mut map, v6(104), Some(REAL)));
+        assert!(!t.apply(&mut map, v6(104), Some(REAL), false));
         assert_eq!(map["pc"].ip, "169.254.1.1");
         // IPv4 works: stay, even for IPv6.
         map.get_mut("pc").unwrap().reachability = Reachability::Reachable;
-        assert!(!t.apply(&mut map, v6(105), Some(REAL)));
+        assert!(!t.apply(&mut map, v6(105), Some(REAL), false));
         // Cable moved: the old address goes quiet and the new one takes over.
-        assert!(t.apply(&mut map, v6(110), Some(REAL)));
+        assert!(t.apply(&mut map, v6(110), Some(REAL), false));
+    }
+
+    /// Plugging in a cable moves the computers over to it, pulling it moves them back to Wi-Fi.
+    #[test]
+    fn a_cable_is_preferred_to_wifi_in_both_directions() {
+        let (mut t, mut map) = (PeerTracker::default(), HashMap::new());
+        let wifi = |at| PeerInfo { cable_kind: CableKind::Wifi, interface_name: "WiFi".into(), ..peer("pc", REAL, "192.168.1.9", at) };
+        let cable = |at| peer("pc", REAL, "fe80::1%21", at);
+        // As in the loop, only in wireless mode; `refresh` would drop it otherwise.
+        t.apply(&mut map, wifi(100), Some(REAL), false);
+        map.get_mut("pc").unwrap().reachability = Reachability::Reachable;
+        assert!(t.apply(&mut map, cable(101), Some(REAL), false), "over to the cable although Wi-Fi works");
+        assert!(!t.apply(&mut map, wifi(102), Some(REAL), false), "not back while the cable is new");
+        map.get_mut("pc").unwrap().reachability = Reachability::Reachable;
+        assert!(!t.apply(&mut map, wifi(103), Some(REAL), false));
+        assert!(t.apply(&mut map, wifi(110), Some(REAL), false), "the cable went quiet");
+        // A cable that does not work is not tried again right away.
+        t.apply(&mut map, cable(111), Some(REAL), false);
+        map.get_mut("pc").unwrap().reachability = Reachability::TimedOut;
+        assert!(t.apply(&mut map, wifi(112), Some(REAL), false));
+        assert!(!t.apply(&mut map, cable(113), Some(REAL), false));
+        assert_eq!(map["pc"].cable_kind, CableKind::Wifi);
+    }
+
+    #[test]
+    fn a_hidden_computer_does_not_give_its_name() {
+        let b = DiscoveryBeacon {
+            device_id: "a".into(), device_name: "My laptop".into(), os: "windows".into(), port: 1,
+            fingerprint_sha256: REAL.into(), proto: 1, ask: false, hidden: true,
+        };
+        let wifi = parse_beacon(&b.bytes(true)).unwrap();
+        assert_eq!((wifi.device_name.as_str(), wifi.hidden, wifi.ask), (NO_NAME, true, true));
+        let open = DiscoveryBeacon { hidden: false, ..b };
+        assert_eq!(parse_beacon(&open.bytes(false)).unwrap().device_name, "My laptop");
+    }
+
+    #[test]
+    fn a_sweep_stays_inside_the_network_and_small() {
+        let n = neighbours([192, 168, 1, 20].into(), [255, 255, 255, 0].into());
+        assert_eq!((n.len(), n[0], n[252]), (253, IpAddr::from([192, 168, 1, 1]), IpAddr::from([192, 168, 1, 254])));
+        assert_eq!(neighbours([10, 1, 2, 3].into(), [255, 0, 0, 0].into()).len(), 253, "a huge network is not searched");
+        assert_eq!(neighbours([192, 168, 1, 5].into(), [255, 255, 255, 252].into()), [IpAddr::from([192, 168, 1, 6])]);
     }
 
     #[test]
     fn refresh_expires_peers_and_follows_pairing_changes() {
         let (mut t, mut map) = (PeerTracker::default(), HashMap::new());
-        t.apply(&mut map, peer("pc", REAL, "169.254.1.1", 100), None);
+        t.apply(&mut map, peer("pc", REAL, "169.254.1.1", 100), None, false);
         let pins = |p: Option<&str>| HashMap::from([("pc".to_string(), p.map(String::from))]);
         assert!(!t.refresh(&mut map, &pins(None), 101));
         assert!(t.refresh(&mut map, &pins(Some(REAL)), 101));

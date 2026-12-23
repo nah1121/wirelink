@@ -107,7 +107,7 @@ export function FilesPage() {
         )}
       </header>
       {!online ? (
-        <Empty title={`${target.name} is offline`}>Connect the cable and open WireLink on it to see its files.</Empty>
+        <Empty title={`${target.name} is offline`}>Connect it and open WireLink on it to see its files.</Empty>
       ) : (
         <>
           <div className="toolbar">

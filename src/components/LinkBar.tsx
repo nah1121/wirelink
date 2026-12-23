@@ -1,10 +1,11 @@
 import { ChevronDown, Laptop } from "lucide-react";
-import { cableName, linkSpeed } from "../format";
+import { cableName, linkLimit } from "../format";
 import { useApp } from "../state";
+import { ModeSwitch } from "./ModeSwitch";
 import { Button } from "./ui";
 import { PeerProblem } from "./PeerProblem";
 
-/** The two computers and the cable between them, drawn like the WireLink mark. */
+/** The two computers and the connection between them, drawn like the WireLink mark. */
 export function LinkBar() {
   const { settings, target, targets, setTarget, diag, transfers, peers, go } = useApp();
   const moving = transfers.filter((t) => t.state === "active" && t.peer_id === target?.id);
@@ -12,19 +13,21 @@ export function LinkBar() {
   const into = moving.some((t) => t.direction === "receive");
   const adapter = diag?.active_interfaces.find((a) => a.name === target?.peer?.interface_name)
     ?? diag?.active_interfaces.find((a) => a.eligible_for_binding);
+  const wireless = settings.mode === "wireless";
   const strangers = peers.filter((p) => !p.trusted);
 
   const on = !!target?.online;
   const blocked = on && ["refused", "timed_out", "unreachable"].includes(target.peer!.reachability);
   const word = blocked ? "Cannot be reached" : on ? "Connected" : "Offline";
   const label = on
-    ? [cableName[target.peer!.cable_kind], linkSpeed(adapter?.speed_hint_mbps ?? null)].filter(Boolean).join(", ")
+    ? [cableName[target.peer!.cable_kind], linkLimit(target.peer!.cable_kind, adapter?.speed_hint_mbps ?? null)].filter(Boolean).join(", ")
     : diag?.status === "ready"
-      ? target ? `Cable ready, waiting for ${target.name}` : "Cable ready"
-      : diag?.headline ?? "Looking for a cable";
+      ? target ? `${wireless ? "Looking" : "Cable ready, waiting"} for ${target.name}` : diag.headline
+      : diag?.headline ?? "Looking for a connection";
 
   return (
     <section className="linkbar" aria-label="Connection">
+      <ModeSwitch />
       <div className={`link ${on && !blocked ? "on" : ""} ${out ? "out" : ""} ${into ? "into" : ""}`}>
         <div className="pc mine">
           <Laptop size={22} aria-hidden />
@@ -69,15 +72,16 @@ export function LinkBar() {
       )}
       {!on && diag?.status === "ready" && target && (
         <ul className="tips">
-          <li>Check that {target.name} is awake and WireLink is open on it.</li>
+          <li>Check that {target.name} is awake and WireLink is open on it{wireless ? ", also set to Wireless" : ""}.</li>
+          {wireless && <li>Both computers must be on the same network. Guest networks often keep them apart.</li>}
           {diag.recommendations.map((r) => <li key={r}>{r}</li>)}
         </ul>
       )}
       {strangers.length > 0 && (
         <div className="notice">
           <span>
-            {strangers.length === 1 ? <><strong>{strangers[0].device_name}</strong> is on the cable and not paired yet.</>
-              : `${strangers.length} computers on the cable are not paired yet.`}
+            {strangers.length === 1 ? <><strong>{strangers[0].device_name}</strong> is {wireless ? "nearby" : "on the cable"} and not paired yet.</>
+              : `${strangers.length} computers ${wireless ? "nearby" : "on the cable"} are not paired yet.`}
           </span>
           <Button kind="primary" onClick={() => go("computers")}>Pair</Button>
         </div>

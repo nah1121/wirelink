@@ -45,6 +45,15 @@ pub enum WireLinkError {
     /// The user of the other computer paused or cancelled.
     #[error("Stopped on the other computer")]
     StoppedByPeer { cancel: bool },
+
+    /// The certificate is not the one from the pairing: somebody else uses this address.
+    #[error("Another computer answered in its place.")]
+    WrongComputer,
+
+    /// Nothing is wrong with the file, but it cannot go on until somebody helps, e.g. because a disk
+    /// is full. The transfer pauses and keeps what it has.
+    #[error("{0}")]
+    OnHold(String),
 }
 
 const NOT_PAIRED: &str =
@@ -55,6 +64,7 @@ impl WireLinkError {
     pub fn net(e: std::io::Error) -> Self {
         if let Some(t) = e.get_ref().and_then(|i| i.downcast_ref::<rustls::Error>()) {
             return match t {
+                rustls::Error::General(m) if m.starts_with(crate::security::tls::PIN_MISMATCH) => Self::WrongComputer,
                 rustls::Error::AlertReceived(_) => Self::Tls(NOT_PAIRED.into()),
                 other => Self::Tls(other.to_string()),
             };
@@ -69,7 +79,12 @@ impl WireLinkError {
     }
 
     pub fn is_link(&self) -> bool {
-        matches!(self, Self::Link(_) | Self::PeerNotFound(_))
+        matches!(self, Self::Link(_) | Self::PeerNotFound(_) | Self::WrongComputer)
+    }
+
+    pub fn is_disk_full(&self) -> bool {
+        let full: &[i32] = if cfg!(windows) { &[112, 39] } else { &[28] };
+        matches!(self, Self::Io(e) if e.raw_os_error().is_some_and(|c| full.contains(&c)))
     }
 
     /// A message for people, for file errors that would otherwise be raw OS text.
@@ -79,8 +94,7 @@ impl WireLinkError {
             return match e.kind() {
                 NotFound => "The file or folder no longer exists.".into(),
                 PermissionDenied => "WireLink is not allowed to use this file or folder, or another program has it open.".into(),
-                _ if matches!(e.raw_os_error(), Some(112) | Some(39)) && cfg!(windows) => "The disk is full.".into(),
-                _ if e.raw_os_error() == Some(28) && cfg!(unix) => "The disk is full.".into(),
+                _ if self.is_disk_full() => "The disk is full.".into(),
                 _ if matches!(e.raw_os_error(), Some(32) | Some(33)) && cfg!(windows) => {
                     "Another program has this file open.".into()
                 }

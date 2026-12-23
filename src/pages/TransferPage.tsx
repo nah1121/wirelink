@@ -19,11 +19,11 @@ export function TransferPage() {
     <>
       <h1 className="sr-only">Transfer</h1>
       <LinkBar />
-      <section className={`dropzone ${can ? "" : "off"}`}>
+      <section className={`dropzone ${target ? "" : "off"}`}>
         <h2>{target ? `Send to ${target.name}` : "Send files"}</h2>
         <p>
           {can ? "Drop files or folders anywhere in this window, or choose them here."
-            : target ? `You can send as soon as ${target.name} is connected.`
+            : target ? `${target.name} is not connected. Choose files now and they go by themselves once it is.`
             : targets.length === 0 ? "Pair the other computer once, then send as often as you like." : "Choose a computer above."}
         </p>
         <div className="drop-actions">
@@ -31,8 +31,8 @@ export function TransferPage() {
             <Button kind="primary" onClick={() => go("computers")}>Pair a computer</Button>
           ) : (
             <>
-              <Button kind="primary" icon={<FilePlus2 size={18} />} disabled={!can} onClick={() => pickFiles().then(send, fail)}>Choose files</Button>
-              <Button icon={<FolderPlus size={18} />} disabled={!can} onClick={() => pickFolder("Choose a folder to send").then((p) => (p ? send([p]) : undefined), fail)}>Choose a folder</Button>
+              <Button kind="primary" icon={<FilePlus2 size={18} />} disabled={!target} onClick={() => pickFiles().then((p) => send(p), fail)}>Choose files</Button>
+              <Button icon={<FolderPlus size={18} />} disabled={!target} onClick={() => pickFolder("Choose a folder to send").then((p) => (p ? send([p]) : undefined), fail)}>Choose a folder</Button>
               <Button icon={<MessageSquareText size={18} />} disabled={!can} onClick={() => setDialog("text")}>Send text</Button>
               <Button icon={<HardDriveUpload size={18} />} disabled={!can} onClick={() => setDialog("move")}>Move to a new PC</Button>
             </>

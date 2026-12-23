@@ -24,6 +24,7 @@ function status(b: Batch): { text: string; tone: "" | "good" | "warn" | "bad" } 
     case "active":
       return { text: b.eta_secs === null ? (send ? "Sending" : "Receiving") : timeLeft(b.eta_secs), tone: "" };
     case "waiting_for_peer":
+      if (b.local && b.done_bytes === 0 && b.files_done === 0) return { text: `Goes by itself when ${b.peer_name} is connected`, tone: "warn" };
       return { text: `Connection lost. Continues by itself when ${b.peer_name} is back.`, tone: "warn" };
     case "paused":
       return { text: b.note ?? (b.stopped_by_peer ? `Paused on ${b.peer_name}` : "Paused"), tone: "warn" };

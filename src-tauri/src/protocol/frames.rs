@@ -67,6 +67,9 @@ pub enum RequestFrame {
         /// The sender's protocol version, so replies it cannot understand are never used.
         #[serde(default)]
         proto: u32,
+        /// The sender can use extra connections for this file.
+        #[serde(default)]
+        lanes: bool,
     },
     /// Create a folder of a send, so empty folders arrive too. Protocol 1.
     PushDir {
@@ -99,6 +102,17 @@ pub enum RequestFrame {
         batch: Option<BatchInfo>,
         #[serde(default)]
         transfer_id: Option<String>,
+        #[serde(default)]
+        lanes: bool,
+    },
+    /// Turns this connection into an extra one for the file that offered `token`.
+    Lane {
+        token: String,
+        number: u8,
+    },
+    /// Follows a reply with a `lane_token`: which extra connections joined. Data comes next.
+    LanesOpen {
+        numbers: Vec<u8>,
     },
     /// A short text message or clipboard contents (up to `MAX_TEXT_BYTES`).
     SendText {
@@ -122,6 +136,9 @@ pub enum ResponseFrame {
     },
     PushReady {
         resume_offset: u64,
+        /// Extra connections may join with this. Only set when the request asked for it.
+        #[serde(default)]
+        lane_token: Option<String>,
     },
     /// The user on the receiving PC declined (or did not answer in time).
     Declined,
@@ -134,6 +151,9 @@ pub enum ResponseFrame {
     /// The user of the other PC paused or cancelled this batch. Protocol 1.
     Stopped {
         cancel: bool,
+        /// Why it had to pause by itself, e.g. a full disk.
+        #[serde(default)]
+        note: Option<String>,
     },
     PullReady {
         file_name: String,
@@ -143,6 +163,8 @@ pub enum ResponseFrame {
         modified_ms: Option<i64>,
         #[serde(default)]
         unix_mode: Option<u32>,
+        #[serde(default)]
+        lane_token: Option<String>,
     },
     Ok {
         message: String,

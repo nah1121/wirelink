@@ -43,6 +43,17 @@ pub enum DuplicatePolicy {
     Skip,
 }
 
+/// Which connections WireLink may use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum LinkMode {
+    /// Only a cable between two computers.
+    #[default]
+    Wired,
+    /// The local network as well. A direct cable is still used when there is one.
+    Wireless,
+}
+
 fn default_true() -> bool {
     true
 }
@@ -116,6 +127,11 @@ pub struct AppConfig {
     /// Desktop notifications for incoming files and text.
     #[serde(default = "default_true")]
     pub notifications: bool,
+    #[serde(default)]
+    pub mode: LinkMode,
+    /// On a shared network, let computers that are not paired see this one.
+    #[serde(default = "default_true")]
+    pub discoverable: bool,
     /// The first-run guide was finished or skipped.
     #[serde(default)]
     pub onboarded: bool,
@@ -142,6 +158,8 @@ pub struct SettingsPatch {
     pub close_to_tray: Option<bool>,
     pub notifications: Option<bool>,
     pub onboarded: Option<bool>,
+    pub mode: Option<LinkMode>,
+    pub discoverable: Option<bool>,
 }
 
 /// Device names travel in broadcasts and prompts: one line, no control characters, 64 at most.
@@ -199,6 +217,8 @@ impl AppConfig {
             close_to_tray: true,
             notifications: true,
             onboarded: false,
+            mode: LinkMode::Wired,
+            discoverable: true,
             tray_note_shown: false,
             path: None,
         }
@@ -306,7 +326,7 @@ impl AppConfig {
             next.download_dir = checked_folder(&d)?;
         }
         macro_rules! set { ($($f:ident),*) => { $( if let Some(v) = p.$f { next.$f = v; } )* } }
-        set!(auto_accept, duplicate_policy, history_enabled, start_with_windows, close_to_tray, notifications, onboarded);
+        set!(auto_accept, duplicate_policy, history_enabled, start_with_windows, close_to_tray, notifications, onboarded, mode, discoverable);
         if next.auto_accept != self.auto_accept || next.shared_dir != self.shared_dir {
             next.save_everywhere()?;
         } else {
@@ -314,6 +334,11 @@ impl AppConfig {
         }
         *self = next;
         Ok(())
+    }
+
+    /// Strangers on the network do not get to know this computer. Does not matter on a cable.
+    pub fn hidden(&self) -> bool {
+        self.mode == LinkMode::Wireless && !self.discoverable
     }
 
     /// A plain warning when the shared folder exposes more than people usually intend.

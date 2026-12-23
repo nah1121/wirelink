@@ -4,6 +4,7 @@ pub mod config;
 pub mod desktop;
 pub mod error;
 pub mod network;
+pub mod outbox;
 pub mod privilege;
 pub mod protocol;
 pub mod security;
@@ -27,6 +28,10 @@ use tauri::{Emitter, Manager};
 
 /// Things that went wrong while starting, for the interface to show.
 pub struct StartNotes(pub Mutex<Vec<String>>);
+
+/// Files chosen outside the window, until the interface asks which computer they go to.
+#[derive(Default)]
+pub struct Chosen(pub Mutex<Vec<String>>);
 
 /// The last log lines, for "Save support report".
 #[derive(Clone, Default)]
@@ -101,6 +106,8 @@ fn start_background(app: &tauri::AppHandle, e: &Arc<Engine>) {
                 port: c.listen_port,
                 fingerprint_sha256: e.identity.fingerprint_sha256.clone(),
                 proto: protocol::PROTO_VERSION,
+                ask: false,
+                hidden: c.hidden(),
             }
         }
     });
@@ -109,7 +116,7 @@ fn start_background(app: &tauri::AppHandle, e: &Arc<Engine>) {
         move |id: &str| lock(&e.cfg).trusted_peers.get(id).cloned()
     });
     tauri::async_runtime::spawn(async move {
-        run_discovery_loop(beacon, eng.peers.clone(), pin, move |list| {
+        run_discovery_loop(beacon, eng.peers.clone(), pin, eng.hints.clone(), move |list| {
             let _ = h.emit("peers", list);
         })
         .await;
@@ -163,6 +170,12 @@ fn start_background(app: &tauri::AppHandle, e: &Arc<Engine>) {
                 awake.set(eng.store.moving());
             }
             eng.store.persist(false);
+            let chosen = outbox::collect();
+            if !chosen.is_empty() {
+                lock(&h.state::<Chosen>().0).extend(chosen);
+                desktop::show_main_window(&h);
+                let _ = h.emit("outbox", ());
+            }
         }
     });
 }
@@ -172,6 +185,7 @@ pub fn run() {
     let recent = RecentLog::default();
     let filter = env_logger::Env::default().default_filter_or("warn,wirelink_lib=info");
     let _ = env_logger::Builder::from_env(filter).target(env_logger::Target::Pipe(Box::new(recent.clone()))).try_init();
+    outbox::note_args();
     // rustls needs one crypto provider installed before the first connection.
     let _ = security::tls::provider().install_default();
 
@@ -191,6 +205,7 @@ pub fn run() {
         ))
         .manage(commands::PendingUpdate::default())
         .manage(desktop::HasTray::default())
+        .manage(Chosen::default())
         .manage(recent)
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
@@ -204,6 +219,7 @@ pub fn run() {
             let dir = AppConfig::config_dir();
             #[cfg_attr(not(unix), allow(unused_mut))]
             let (cfg, mut notes) = AppConfig::load(&dir);
+            network::interface::set_wireless(cfg.mode == config::LinkMode::Wireless);
             let identity = match DeviceIdentity::load_or_generate(&dir) {
                 Ok(i) => i,
                 Err(e) => fatal(&format!(
@@ -219,7 +235,7 @@ pub fn run() {
             }
             let history = History::load_from(dir.join("history.json"), cfg.history_enabled);
             let store = Store::new(Some(history.clone()), Some(dir.join("transfers")));
-            store.restore();
+            let go_on = store.restore();
             let handle = app.handle().clone();
             let engine = Engine::new(cfg, identity, history, store, is_connection_on_cable, Box::new(move |ev| on_event(&handle, ev)));
             app.manage(engine.clone());
@@ -234,6 +250,7 @@ pub fn run() {
                 desktop::show_main_window(app.handle());
             }
             start_background(app.handle(), &engine);
+            tauri::async_runtime::spawn(async move { engine.continue_after_start(go_on).await });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -243,10 +260,12 @@ pub fn run() {
             commands::update_device,
             commands::remove_device,
             commands::start_pairing,
+            commands::find_address,
             commands::respond_pairing,
             commands::browse,
             commands::make_folder,
             commands::send_paths,
+            commands::take_chosen,
             commands::download,
             commands::pause_transfer,
             commands::cancel_transfer,
@@ -281,6 +300,11 @@ pub fn run() {
             }
             #[cfg(target_os = "macos")]
             tauri::RunEvent::Reopen { .. } => desktop::show_main_window(app),
+            // Dropped on the Dock icon, or "Open With" in Finder.
+            #[cfg(target_os = "macos")]
+            tauri::RunEvent::Opened { urls } => {
+                outbox::note(&urls.iter().filter_map(|u| u.to_file_path().ok()).collect::<Vec<_>>())
+            }
             _ => {}
         });
 }

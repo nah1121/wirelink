@@ -73,6 +73,25 @@ fn numbered(final_path: &Path, n: u32) -> PathBuf {
     final_path.with_file_name(format!("{stem} ({n}){ext}"))
 }
 
+/// Rename in one step that fails if `to` exists. `None` where the system cannot do that; for a path
+/// it cannot handle, the slower way below decides.
+fn rename_new(from: &Path, to: &Path) -> Option<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        let wide = |p: &Path| p.as_os_str().encode_wide().chain(Some(0)).collect::<Vec<u16>>();
+        let (from, to) = (wide(from), wide(to));
+        // SAFETY: both are NUL-terminated and outlive the call.
+        let ok = unsafe { windows_sys::Win32::Storage::FileSystem::MoveFileExW(from.as_ptr(), to.as_ptr(), 0) };
+        (ok != 0).then_some(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (from, to);
+        None
+    }
+}
+
 /// Move a finished partial file to its final name without ever destroying an existing file, unless
 /// the policy is Replace. `None` means the policy is Skip and the name is taken.
 pub fn publish(part: &Path, final_path: &Path, policy: DuplicatePolicy) -> Result<Option<PathBuf>> {
@@ -87,6 +106,9 @@ pub fn publish(part: &Path, final_path: &Path, policy: DuplicatePolicy) -> Resul
     }
     for n in 0..10_000 {
         let target = if n == 0 { final_path.to_path_buf() } else { numbered(final_path, n) };
+        if rename_new(part, &target).is_some() {
+            return Ok(Some(target));
+        }
         // create_new claims the name atomically, so nothing can appear between a check and the rename.
         match fs::OpenOptions::new().write(true).create_new(true).open(&target) {
             Ok(f) => {
@@ -147,15 +169,10 @@ pub fn human_bytes(b: u64) -> String {
     format!("{v:.*} {}", if u == 0 { 0 } else { 1 }, ["B", "KB", "MB", "GB", "TB"][u])
 }
 
-pub fn check_free_space(dir: &Path, required: u64) -> Result<()> {
-    match free_space(dir) {
-        Some(free) if free < required => Err(WireLinkError::Protocol(format!(
-            "Not enough free space on the receiving computer: {} needed, {} free.",
-            human_bytes(required),
-            human_bytes(free)
-        ))),
-        _ => Ok(()),
-    }
+/// "5.0 GB needed, 1.2 GB free" if `required` bytes do not fit.
+pub fn lacks_space(dir: &Path, required: u64) -> Option<String> {
+    let free = free_space(dir).filter(|&f| f < required)?;
+    Some(format!("{} needed, {} free", human_bytes(required), human_bytes(free)))
 }
 
 /// Mark a received file as coming from another computer, so the OS warns before running it.
@@ -258,8 +275,8 @@ mod tests {
         let d = dir("space");
         let free = free_space(&d).expect("known volume");
         assert!(free > 0);
-        assert!(check_free_space(&d, 1).is_ok());
-        assert!(check_free_space(&d, u64::MAX).is_err(), "a file that cannot fit must be refused");
+        assert!(lacks_space(&d, 1).is_none());
+        assert!(lacks_space(&d, u64::MAX).is_some(), "a file that cannot fit must be refused");
         let _ = fs::remove_dir_all(d);
     }
 

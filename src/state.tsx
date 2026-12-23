@@ -49,8 +49,11 @@ interface App {
   dropToast: (id: number) => void;
   say: (text: string) => void;
   fail: (e: unknown) => void;
-  /** Send to the chosen computer and show the result. */
-  send: (paths: string[]) => Promise<void>;
+  /** Send to a computer, by default the chosen one, and show the result. */
+  send: (paths: string[], to?: string) => Promise<void>;
+  /** Chosen outside the window, waiting for a computer to send to. */
+  outbox: string[];
+  clearOutbox: () => void;
 }
 
 const Ctx = createContext<App | null>(null);
@@ -81,6 +84,7 @@ export function AppProvider({ children, splash }: { children: ReactNode; splash:
   const [chosen, setChosen] = useState(() => localStorage.getItem(TARGET_KEY) ?? "");
   const [page, go] = useState<Page>("transfer");
   const [toasts, setToasts] = useState<Toast[]>([]);
+  const [outbox, setOutbox] = useState<string[]>([]);
   const closed = useRef(new Set<string>());
   const stopped = useRef("");
 
@@ -95,7 +99,9 @@ export function AppProvider({ children, splash }: { children: ReactNode; splash:
 
   useEffect(() => {
     // Listen first, then load: nothing that happens in between can be missed.
+    const chosen = () => void api.takeChosen().then((p) => p?.length && setOutbox((q) => [...new Set([...q, ...p])]), () => {});
     const offs = [
+      on("outbox", chosen),
       on<Peer[]>("peers", setPeers),
       on<Device[]>("devices", setDevices),
       on<Batch[]>("transfers", setTransfers),
@@ -128,6 +134,7 @@ export function AppProvider({ children, splash }: { children: ReactNode; splash:
         // The window may still be hidden in the tray, so these stay until someone closes them.
         s.notes.forEach((n) => toast(n, true, true));
         setReady(true);
+        chosen();
       })
       .catch((e) => setBroken(String(e)));
     api.diagnostics().then(setDiag).catch(() => {});
@@ -169,11 +176,11 @@ export function AppProvider({ children, splash }: { children: ReactNode; splash:
   const pair = useCallback((id: string) => void api.startPairing(id).catch(fail), [fail]);
 
   const send = useCallback(
-    async (paths: string[]) => {
+    async (paths: string[], to = target?.id) => {
       if (paths.length === 0) return;
-      if (!target) return fail("Pair a computer first.");
+      if (!to) return fail("Pair a computer first.");
       try {
-        await api.sendPaths(target.id, paths);
+        await api.sendPaths(to, paths);
         go("transfer");
       } catch (e) {
         fail(e);
@@ -187,7 +194,7 @@ export function AppProvider({ children, splash }: { children: ReactNode; splash:
     <Ctx.Provider
       value={{
         ...about, settings, setSettings, devices, setDevices, peers, transfers, requests, texts, pairing, diag, update, setUpdate, installing, setInstalling,
-        targets, target, setTarget, page, go, toasts, dropToast, say, fail, pair, send,
+        targets, target, setTarget, page, go, toasts, dropToast, say, fail, pair, send, outbox, clearOutbox: () => setOutbox([]),
         dropRequest: (id) => setRequests((q) => q.filter((x) => x.request_id !== id)),
         dropText: (id) => setTexts((q) => q.filter((x) => x.id !== id)),
         closePairing: () => {

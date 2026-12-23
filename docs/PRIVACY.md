@@ -2,11 +2,11 @@
 
 ## In short
 
-WireLink has no accounts, no analytics and no advertising. Your files go directly from one of your computers to the other over the cable. We never receive them. The app makes one kind of internet request: it checks GitHub for updates.
+WireLink has no accounts, no analytics and no advertising. Your files go directly from one of your computers to the other, over the cable or your local network. We never receive them. The app makes one kind of internet request: it checks GitHub for updates.
 
 ## Your files
 
-Files, folders and text that you send travel over the direct connection between the two computers, encrypted with TLS 1.3. They do not pass through our servers, and we cannot see them, their names or how much you transfer.
+Files, folders and text that you send travel between the two computers over the cable or your local network, encrypted with TLS 1.3. They do not pass through our servers, and we cannot see them, their names or how much you transfer.
 
 ## Data kept on your computer
 
@@ -22,7 +22,9 @@ None of this is sent to us. Removing the app may leave these files behind. You c
 
 ## What the other computer can see
 
-While WireLink is open, it announces itself on the cable connection so that the other computer can find it. The announcement contains the device name, device ID, operating system, port number, the fingerprint of the security certificate and the protocol version. It goes out on connections that WireLink recognises as a direct cable.
+While WireLink is open, it announces itself on the connection so that the other computer can find it. The announcement contains the device name, device ID, operating system, port number, the fingerprint of the security certificate and the protocol version. In Wired mode it goes out only on connections that WireLink recognises as a direct cable.
+
+In Wireless mode it also goes to the local network you are connected to, so anyone on that network can read it. If you turn off "Let new computers find this one", the device name is left out and new pairings are refused. The device ID and fingerprint are still sent, because your paired computers recognise it by them.
 
 A paired computer can also see the contents of the folder you share.
 
