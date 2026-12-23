@@ -579,7 +579,10 @@ async fn a_file_saved_during_the_copy_is_never_mixed() {
     for download in [false, true] {
         let (a, b, ab, _y) = pair_up().await;
         ab.drag.store(3, Ordering::Relaxed);
-        let (old, new) = (noise(8_000_000), noise(8_000_001)[1..].to_vec());
+        // Too big for the network buffers. A smaller file can be sent completely, and rightly in its
+        // old form, before the change below.
+        let size = 48_000_000;
+        let (old, new) = (noise(size), noise(size + 1)[1..].to_vec());
         let src = if download { b.file("shared/big.bin", &old) } else { a.file("big.bin", &old) };
         let id = if download {
             let list = a.e.browse(&b.id(), "").await.unwrap();
@@ -594,7 +597,35 @@ async fn a_file_saved_during_the_copy_is_never_mixed() {
         ab.drag.store(0, Ordering::Relaxed);
         a.state(&id, BatchState::Completed).await;
         let to = if download { &a } else { &b };
-        assert!(read(to.down().join("big.bin")) == new, "mixed contents (download={download})");
+        let got = read(to.down().join("big.bin"));
+        assert!(got == new || got == old, "mixed contents (download={download})");
+        assert!(got == new, "the old version arrived (download={download})");
+        assert_eq!(to.parts(), 0, "download={download}");
+    }
+}
+
+/// Many programs save by emptying the file first and then writing it again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_that_is_emptied_and_saved_again_during_the_copy_is_sent_again() {
+    for download in [false, true] {
+        let (a, b, ab, _y) = pair_up().await;
+        ab.drag.store(3, Ordering::Relaxed);
+        let (old, new) = (noise(48_000_000), noise(5_000_000));
+        let src = if download { b.file("shared/big.bin", &old) } else { a.file("big.bin", &old) };
+        let id = if download {
+            let list = a.e.browse(&b.id(), "").await.unwrap();
+            a.e.download(&b.id(), list).unwrap()
+        } else {
+            a.e.send(&b.id(), vec![src.clone()], String::new(), None).unwrap()
+        };
+        a.wait(&id, |v| v.done_bytes > 2_000_000).await;
+        std::fs::write(&src, b"").unwrap();
+        ab.drag.store(0, Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        std::fs::write(&src, &new).unwrap();
+        a.state(&id, BatchState::Completed).await;
+        let to = if download { &a } else { &b };
+        assert!(read(to.down().join("big.bin")) == new, "download={download}");
         assert_eq!(to.parts(), 0, "download={download}");
     }
 }

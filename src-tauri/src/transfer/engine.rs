@@ -665,11 +665,10 @@ impl Engine {
                     }
                     // The other side may close a connection that sat idle; that is not a lost cable.
                     Err(e) if e.is_link() && reused && !fresh_try && !stop() => fresh_try = true,
-                    // Saved again during the copy: start over with the new contents.
-                    Err(WireLinkError::Changed) if changes < 3 && !stop() => {
-                        if changes > 0 {
-                            tokio::time::sleep(Duration::from_secs(1)).await;
-                        }
+                    // Saved again during the copy: start over with the new contents. Many programs
+                    // empty the file first, so give them a moment to finish.
+                    Err(WireLinkError::Changed) if changes < 5 && !stop() => {
+                        tokio::time::sleep(Duration::from_secs(1)).await;
                         changes += 1;
                         file = self.store.file(id, &file.id).unwrap_or(file);
                     }

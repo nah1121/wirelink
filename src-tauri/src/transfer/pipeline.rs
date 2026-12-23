@@ -69,7 +69,7 @@ fn hash_prefix(path: &Path, len: u64, halt: &AtomicBool) -> Result<Hasher> {
         }
         let n = file.read(&mut buf[..left.min(CHUNK_SIZE as u64) as usize])?;
         if n == 0 {
-            return Err(WireLinkError::Protocol("The file changed since the transfer began.".into()));
+            return Err(WireLinkError::Changed);
         }
         hasher.update(&buf[..n]);
         left -= n as u64;
@@ -174,7 +174,7 @@ where
     w.flush().await.map_err(WireLinkError::net)?;
     let hasher = reader.await.map_err(join_err)??;
     if sent != total {
-        return Err(WireLinkError::Protocol("The file became shorter while it was being sent.".into()));
+        return Err(WireLinkError::Changed);
     }
     on_progress(sent);
     Ok(hasher.finalize().to_hex().to_string())
