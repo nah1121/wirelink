@@ -72,21 +72,13 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
-          BODY: |
-            Cable-only file transfer and remote folder browser.
-
-            - Windows: `.exe` (recommended) or `.msi`
-            - macOS: `.dmg` (Apple Silicon `aarch64`, Intel `x64`)
-            - Linux: `.AppImage`, `.deb` or `.rpm`
-
-            Install on both computers, connect them with a cable, then pair them once.
         run: |
           # A re-run of this job reuses its own draft. A published release is never touched.
           existing=$(gh api --paginate "repos/$REPO/releases?per_page=100" \
             --jq '.[] | select(.tag_name == env.TAG) | "\(.id) \(.draft)"')
           if [ -z "$existing" ]; then
             id=$(gh api -X POST "repos/$REPO/releases" \
-              -f tag_name="$TAG" -f name="WireLink $TAG" -f body="$BODY" -F draft=true --jq .id)
+              -f tag_name="$TAG" -f name="WireLink $TAG" -F body=@RELEASE_NOTES.md -F draft=true --jq .id)
           elif [ "$(wc -l <<< "$existing")" -eq 1 ] && [ "${existing#* }" = "true" ]; then
             id=${existing% *}
           else
