@@ -6,11 +6,13 @@
 //! byte is sent: both ends hash as the data flows and compare digests at the end.
 
 use crate::error::{Result, WireLinkError};
-use crate::transfer::hasher::CHUNK_SIZE;
+use crate::transfer::files::CHUNK_SIZE;
 use blake3::Hasher;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
@@ -19,14 +21,41 @@ use tokio::sync::mpsc;
 const PIPELINE_DEPTH: usize = 8;
 /// Progress callbacks are rate-limited so a fast link does not flood the UI.
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
+const POLL: Duration = Duration::from_millis(200);
+/// Before the first byte the other side may be hashing the part it already has.
+const FIRST_BYTE_LIMIT: Duration = Duration::from_secs(30 * 60);
+const IDLE_LIMIT: Duration = Duration::from_secs(60);
+/// Files at least this big are flushed to the disk itself before they are reported as saved.
+const SYNC_FROM: u64 = 1024 * 1024;
 
 fn join_err(e: tokio::task::JoinError) -> WireLinkError {
     WireLinkError::Protocol(format!("Transfer worker failed: {e}"))
 }
 
-/// Hash the first `len` bytes of `path`. Used to resume: the already-transferred prefix is
-/// hashed once so the final digest still covers the whole file.
-pub fn hash_prefix(path: &Path, len: u64) -> Result<Hasher> {
+/// Run `fut`, but give up as soon as the user stops the transfer or nothing happens for `limit`.
+pub async fn guarded<T>(
+    fut: impl std::future::Future<Output = Result<T>>,
+    stop: &impl Fn() -> bool,
+    limit: Duration,
+) -> Result<T> {
+    tokio::pin!(fut);
+    let start = Instant::now();
+    loop {
+        tokio::select! {
+            r = &mut fut => return r,
+            _ = tokio::time::sleep(POLL) => {
+                if stop() {
+                    return Err(WireLinkError::Cancelled);
+                }
+                if start.elapsed() > limit {
+                    return Err(WireLinkError::Link("The other computer stopped responding.".into()));
+                }
+            }
+        }
+    }
+}
+
+fn hash_prefix(path: &Path, len: u64, halt: &AtomicBool) -> Result<Hasher> {
     let mut hasher = Hasher::new();
     if len == 0 {
         return Ok(hasher);
@@ -35,12 +64,12 @@ pub fn hash_prefix(path: &Path, len: u64) -> Result<Hasher> {
     let mut buf = vec![0u8; CHUNK_SIZE];
     let mut left = len;
     while left > 0 {
-        let want = (left as usize).min(CHUNK_SIZE);
-        let n = file.read(&mut buf[..want])?;
+        if halt.load(Ordering::Relaxed) {
+            return Err(WireLinkError::Cancelled);
+        }
+        let n = file.read(&mut buf[..left.min(CHUNK_SIZE as u64) as usize])?;
         if n == 0 {
-            return Err(WireLinkError::Protocol(
-                "File is shorter than the resume offset (it changed since the transfer began)".into(),
-            ));
+            return Err(WireLinkError::Protocol("The file changed since the transfer began.".into()));
         }
         hasher.update(&buf[..n]);
         left -= n as u64;
@@ -48,10 +77,18 @@ pub fn hash_prefix(path: &Path, len: u64) -> Result<Hasher> {
     Ok(hasher)
 }
 
-pub async fn hash_prefix_async(path: PathBuf, len: u64) -> Result<Hasher> {
-    tokio::task::spawn_blocking(move || hash_prefix(&path, len))
-        .await
-        .map_err(join_err)?
+/// Hash the first `len` bytes of `path`. Used to resume: the part that is already across is
+/// hashed once so the final digest still covers the whole file.
+pub async fn hash_prefix_async(path: PathBuf, len: u64, stop: &impl Fn() -> bool) -> Result<Hasher> {
+    if len == 0 {
+        return Ok(Hasher::new());
+    }
+    let halt = Arc::new(AtomicBool::new(false));
+    let h = halt.clone();
+    let task = tokio::task::spawn_blocking(move || hash_prefix(&path, len, &h));
+    let r = guarded(async { task.await.map_err(join_err)? }, stop, Duration::MAX).await;
+    halt.store(true, Ordering::Relaxed);
+    r
 }
 
 /// Rate limiter for progress callbacks.
@@ -73,7 +110,7 @@ impl Throttle {
     }
 }
 
-/// Read `path` from `start` to EOF and write it to `w`, hashing on the way.
+/// Read `path` from `start` to `total` and write it to `w`, hashing on the way.
 /// `hasher` must already contain the hash of bytes `0..start`. Returns the whole-file digest.
 /// Errors if the file does not contain exactly `total` bytes.
 pub async fn send_file<W>(
@@ -94,10 +131,13 @@ where
         let mut hasher = hasher;
         let mut file = File::open(&path)?;
         file.seek(SeekFrom::Start(start))?;
-        loop {
-            let mut buf = vec![0u8; CHUNK_SIZE];
+        // Never send more than announced, even if the file is growing.
+        let mut left = total.saturating_sub(start);
+        while left > 0 {
+            let want = left.min(CHUNK_SIZE as u64) as usize;
+            let mut buf = vec![0u8; want];
             let mut filled = 0;
-            while filled < CHUNK_SIZE {
+            while filled < want {
                 let n = file.read(&mut buf[filled..])?;
                 if n == 0 {
                     break;
@@ -108,6 +148,7 @@ where
                 break;
             }
             buf.truncate(filled);
+            left -= filled as u64;
             hasher.update(&buf);
             if tx.blocking_send(buf).is_err() {
                 break; // network side gave up
@@ -123,36 +164,20 @@ where
             return Err(WireLinkError::Cancelled);
         }
         // A stalled connection must not keep Pause and Cancel from working.
-        tokio::select! {
-            r = w.write_all(&chunk) => r?,
-            _ = wait_until(&cancelled) => return Err(WireLinkError::Cancelled),
-        }
+        let limit = if sent == start { FIRST_BYTE_LIMIT } else { FIRST_BYTE_LIMIT.min(IDLE_LIMIT * 5) };
+        guarded(async { w.write_all(&chunk).await.map_err(WireLinkError::net) }, &cancelled, limit).await?;
         sent += chunk.len() as u64;
         if throttle.ready() {
             on_progress(sent);
         }
     }
-    w.flush().await?;
+    w.flush().await.map_err(WireLinkError::net)?;
     let hasher = reader.await.map_err(join_err)??;
     if sent != total {
-        return Err(WireLinkError::Protocol(format!(
-            "The file changed while sending: expected {total} bytes, read {sent}"
-        )));
+        return Err(WireLinkError::Protocol("The file became shorter while it was being sent.".into()));
     }
     on_progress(sent);
     Ok(hasher.finalize().to_hex().to_string())
-}
-
-const POLL: std::time::Duration = std::time::Duration::from_millis(250);
-
-/// Resolves once `stop()` turns true (checked a few times a second).
-async fn wait_until(stop: &impl Fn() -> bool) {
-    loop {
-        tokio::time::sleep(POLL).await;
-        if stop() {
-            return;
-        }
-    }
 }
 
 /// Receive bytes `start..total` from `r` into `part`, hashing on the way.
@@ -181,13 +206,16 @@ where
             file.write_all(&chunk)?;
             hasher.update(&chunk);
         }
-        file.flush()?;
+        if total >= SYNC_FROM {
+            file.sync_all()?;
+        }
         Ok(hasher)
     });
 
     let mut got = start;
     let mut throttle = Throttle::new();
     let mut failure: Option<WireLinkError> = None;
+    let (mut last, mut seen) = (Instant::now(), false);
     while got < total {
         if cancelled() {
             failure = Some(WireLinkError::Cancelled);
@@ -197,23 +225,39 @@ where
         let mut buf = vec![0u8; want];
         let mut filled = 0;
         while filled < want {
+            // Checked here too: a slow link can spend a long time on one chunk.
+            if cancelled() {
+                failure = Some(WireLinkError::Cancelled);
+                break;
+            }
             match tokio::time::timeout(POLL, r.read(&mut buf[filled..])).await {
-                Ok(Ok(n)) if n > 0 => filled += n,
-                Ok(_) => {
-                    failure = Some(WireLinkError::Protocol(
-                        "Connection dropped before the file finished (resumable)".into(),
-                    ));
+                Ok(Ok(0)) => {
+                    failure = Some(WireLinkError::Link("The connection was interrupted.".into()));
+                    break;
+                }
+                Ok(Ok(n)) => {
+                    filled += n;
+                    last = Instant::now();
+                    seen = true;
+                }
+                Ok(Err(e)) => {
+                    failure = Some(WireLinkError::net(e));
                     break;
                 }
                 Err(_) => {
-                    if cancelled() {
-                        failure = Some(WireLinkError::Cancelled);
+                    if last.elapsed() > if seen { IDLE_LIMIT } else { FIRST_BYTE_LIMIT } {
+                        failure = Some(WireLinkError::Link("The other computer stopped responding.".into()));
                         break;
                     }
                 }
             }
         }
         if failure.is_some() {
+            // Keep what did arrive, so a slow link still makes progress between interruptions.
+            buf.truncate(filled);
+            if tx.send(buf).await.is_ok() {
+                got += filled as u64;
+            }
             break;
         }
         got += want as u64;
@@ -227,6 +271,9 @@ where
     drop(tx);
     let written = writer.await.map_err(join_err)?;
     if let Some(e) = failure {
+        if written.is_ok() {
+            on_progress(got);
+        }
         return Err(e);
     }
     let hasher = written?;
@@ -260,8 +307,8 @@ mod tests {
         let total = len as u64;
         let (mut a, mut b) = tokio::io::duplex(256 * 1024);
 
-        let send_hasher = hash_prefix_async(src.clone(), resume).await.unwrap();
-        let recv_hasher = hash_prefix_async(dst.clone(), resume).await.unwrap();
+        let send_hasher = hash_prefix_async(src.clone(), resume, &|| false).await.unwrap();
+        let recv_hasher = hash_prefix_async(dst.clone(), resume, &|| false).await.unwrap();
         let src2 = src.clone();
         let sender = tokio::spawn(async move {
             send_file(&mut a, &src2, resume, total, send_hasher, |_| {}, || false).await
@@ -292,94 +339,26 @@ mod tests {
         roundtrip(1000, 1000).await; // already complete
     }
 
-    /// Old behaviour vs the pipeline over real loopback TCP. Run with:
-    /// `cargo test --release --lib bench_old_vs_pipeline -- --ignored --nocapture`
-    #[tokio::test(flavor = "multi_thread")]
-    #[ignore]
-    async fn bench_old_vs_pipeline() {
-        use tokio::net::{TcpListener, TcpStream};
-        let size: usize = 1 << 30;
-        let src = std::env::temp_dir().join(format!("wirelink_bench_src_{}", std::process::id()));
-        {
-            let mut f = File::create(&src).unwrap();
-            let block = sample(CHUNK_SIZE);
-            for _ in 0..size / CHUNK_SIZE {
-                f.write_all(&block).unwrap();
-            }
-        }
-        let total = size as u64;
-        let dst = std::env::temp_dir().join(format!("wirelink_bench_dst_{}", std::process::id()));
-
-        // Old: hash the whole file, then send; receiver writes, then hashes the whole file again.
-        let t0 = Instant::now();
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let (dst_old, src_old) = (dst.clone(), src.clone());
-        let rx = tokio::spawn(async move {
-            let (mut s, _) = listener.accept().await.unwrap();
-            let mut f = File::create(&dst_old).unwrap();
-            let mut buf = vec![0u8; CHUNK_SIZE];
-            let mut got = 0u64;
-            while got < total {
-                let n = s.read(&mut buf).await.unwrap();
-                f.write_all(&buf[..n]).unwrap();
-                got += n as u64;
-            }
-            drop(f);
-            tokio::task::spawn_blocking(move || crate::transfer::hasher::blake3_file_hex(&dst_old))
-                .await
-                .unwrap()
-                .unwrap();
-        });
-        let h = tokio::task::spawn_blocking(move || crate::transfer::hasher::blake3_file_hex(&src_old))
-            .await
-            .unwrap()
-            .unwrap();
-        let first_byte_old = t0.elapsed();
-        let mut c = TcpStream::connect(addr).await.unwrap();
-        let mut f = File::open(&src).unwrap();
-        let mut buf = vec![0u8; CHUNK_SIZE];
-        loop {
-            let n = f.read(&mut buf).unwrap();
-            if n == 0 {
-                break;
-            }
-            c.write_all(&buf[..n]).await.unwrap();
-        }
-        rx.await.unwrap();
-        let old = t0.elapsed();
-        let _ = h;
-
-        // New: stream immediately while hashing on both sides.
-        let t1 = Instant::now();
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let dst_new = dst.clone();
-        let rx = tokio::spawn(async move {
-            let (mut s, _) = listener.accept().await.unwrap();
-            recv_file(&mut s, &dst_new, 0, total, Hasher::new(), |_| {}, || false).await.unwrap()
-        });
-        let mut c = TcpStream::connect(addr).await.unwrap();
-        let hs = send_file(&mut c, &src, 0, total, Hasher::new(), |_| {}, || false).await.unwrap();
-        let hr = rx.await.unwrap();
-        let new = t1.elapsed();
-        assert_eq!(hs, hr);
-
-        let mb = |d: Duration| size as f64 / 1e6 / d.as_secs_f64();
-        println!(
-            "1 GiB loopback: old {:.2}s ({:.0} MB/s, first byte after {:.2}s) | pipeline {:.2}s ({:.0} MB/s, first byte ~0s)",
-            old.as_secs_f64(), mb(old), first_byte_old.as_secs_f64(), new.as_secs_f64(), mb(new)
-        );
-        let _ = std::fs::remove_file(src);
-        let _ = std::fs::remove_file(dst);
-    }
-
     #[tokio::test]
     async fn sender_detects_file_shorter_than_announced() {
         let src = temp_file("short", &sample(1000));
         let (mut a, _b) = tokio::io::duplex(64 * 1024);
         let r = send_file(&mut a, &src, 0, 5000, Hasher::new(), |_| {}, || false).await;
         assert!(r.is_err());
+        let _ = std::fs::remove_file(src);
+    }
+
+    #[tokio::test]
+    async fn a_growing_file_never_sends_more_than_announced() {
+        let data = sample(5000);
+        let src = temp_file("grow", &data);
+        let (mut a, mut b) = tokio::io::duplex(64 * 1024);
+        let hex = send_file(&mut a, &src, 0, 1000, Hasher::new(), |_| {}, || false).await.unwrap();
+        drop(a);
+        let mut got = Vec::new();
+        b.read_to_end(&mut got).await.unwrap();
+        assert_eq!(got, &data[..1000]);
+        assert_eq!(hex, blake3::hash(&data[..1000]).to_hex().to_string());
         let _ = std::fs::remove_file(src);
     }
 
@@ -395,7 +374,7 @@ mod tests {
         let r = recv_file(&mut b, &dst, 0, (CHUNK_SIZE + 4096) as u64, Hasher::new(), |_| {}, || false).await;
         assert!(r.is_err());
         let len = std::fs::metadata(&dst).unwrap().len();
-        assert_eq!(len, CHUNK_SIZE as u64, "the one complete chunk must be on disk");
+        assert_eq!(len, CHUNK_SIZE as u64 + 100, "everything that arrived must be on disk");
         let _ = std::fs::remove_file(dst);
     }
 }

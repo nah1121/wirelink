@@ -1,5 +1,10 @@
 pub mod approvals;
-pub mod hasher;
+pub mod engine;
+pub mod files;
 pub mod history;
-pub mod manager;
 pub mod pipeline;
+pub mod plan;
+pub mod store;
+
+#[cfg(test)]
+mod e2e;

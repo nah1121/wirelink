@@ -1,5 +1,7 @@
 # WireLink — Complete End-to-End Engineering Specification
 
+> This is the original plan from before the first version. Version 0.3 replaced parts of it, including the elevated mode, pairing and the transfer protocol. See [ARCHITECTURE.md](ARCHITECTURE.md) for how WireLink works now.
+
 **Version:** 1.0 (December 2026)
 
 **Target Platforms:** Windows 11, Linux, macOS (all 6 OS pairs)

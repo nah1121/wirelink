@@ -1,0 +1,50 @@
+const UNITS = ["B", "KB", "MB", "GB", "TB"];
+
+export function bytes(n: number): string {
+  let i = 0;
+  while (n >= 1000 && i < UNITS.length - 1) {
+    n /= 1000;
+    i++;
+  }
+  return `${i === 0 ? n : n.toFixed(n < 10 ? 1 : 0)} ${UNITS[i]}`;
+}
+
+export const count = (n: number) => n.toLocaleString();
+
+export const files = (n: number) => (n === 1 ? "1 file" : `${count(n)} files`);
+
+export function timeLeft(s: number): string {
+  if (s < 5) return "a few seconds left";
+  if (s < 60) return `${Math.ceil(s / 5) * 5} seconds left`;
+  if (s < 3600) return `${Math.ceil(s / 60)} min left`;
+  const h = Math.floor(s / 3600);
+  return `${h} h ${Math.round((s - h * 3600) / 60)} min left`;
+}
+
+export function when(epoch: number): string {
+  if (!epoch) return "";
+  const d = new Date(epoch * 1000);
+  const now = new Date();
+  const time = d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  if (d.toDateString() === now.toDateString()) return `Today, ${time}`;
+  const y = new Date(now);
+  y.setDate(now.getDate() - 1);
+  if (d.toDateString() === y.toDateString()) return `Yesterday, ${time}`;
+  return d.toLocaleDateString([], { day: "numeric", month: "short", year: "numeric" });
+}
+
+export function osName(os: string): string {
+  return { windows: "Windows", macos: "macOS", linux: "Linux" }[os] ?? "";
+}
+
+export const cableName = {
+  usb4_thunderbolt: "USB4 / Thunderbolt cable",
+  direct_ethernet: "Ethernet cable",
+  usb_ethernet_adapter: "USB network adapter",
+  unknown_wired: "Cable",
+} as const;
+
+export function linkSpeed(mbps: number | null): string {
+  if (!mbps) return "";
+  return mbps >= 1000 ? `${+(mbps / 1000).toFixed(1)} Gb/s` : `${mbps} Mb/s`;
+}

@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "WireLink",
-  "version": "0.2.2",
+  "version": "0.3.0",
   "identifier": "com.wirelink.app",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -12,16 +12,16 @@
   "app": {
     "windows": [
       {
-        "title": "WireLink — Cable-Only Transfer",
-        "width": 1080,
-        "height": 700,
-        "minWidth": 820,
+        "title": "WireLink",
+        "width": 1120,
+        "height": 740,
+        "minWidth": 760,
         "minHeight": 540,
         "visible": false
       }
     ],
     "security": {
-      "csp": "default-src 'self'; style-src 'self' 'unsafe-inline'"
+      "csp": "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
     }
   },
   "bundle": {

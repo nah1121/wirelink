@@ -4,14 +4,19 @@
 //! `169.254.x.x` address) that Windows itself reports as Up and Preferred, so the
 //! cable link never appeared. This lists every Up adapter with its Preferred IPv4
 //! addresses, its IPv6 link-local address, its interface index and whether it has a
-//! default gateway (i.e. faces a router rather than a direct cable).
+//! default gateway (i.e. faces a router rather than a direct cable). It also passes on
+//! what the driver says about itself (interface type, description, hardware flags), which
+//! is what decides whether an adapter can be a cable; the display name can be anything.
 
 use crate::network::interface::RawAdapter;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use windows_sys::Win32::NetworkManagement::IpHelper::{
-    GetAdaptersAddresses, GAA_FLAG_INCLUDE_GATEWAYS, GAA_FLAG_SKIP_ANYCAST,
-    GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST, IP_ADAPTER_ADDRESSES_LH,
+    GetAdaptersAddresses, GetIfEntry2, GetIpInterfaceEntry, InitializeIpInterfaceEntry,
+    GAA_FLAG_INCLUDE_GATEWAYS, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER,
+    GAA_FLAG_SKIP_MULTICAST, IP_ADAPTER_ADDRESSES_LH, IP_ADAPTER_DHCP_ENABLED,
+    IP_ADAPTER_IPV4_ENABLED, IP_ADAPTER_IPV6_ENABLED, MIB_IF_ROW2, MIB_IPINTERFACE_ROW,
 };
+use windows_sys::Win32::NetworkManagement::Ndis::NET_LUID_LH;
 use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6, SOCKADDR_IN, SOCKADDR_IN6};
 
 const ERROR_BUFFER_OVERFLOW: u32 = 111;
@@ -25,6 +30,57 @@ fn prefix_to_mask(prefix: u8) -> Ipv4Addr {
 
 fn is_v6_link_local(a: &Ipv6Addr) -> bool {
     (a.segments()[0] & 0xffc0) == 0xfe80
+}
+
+/// Read a NUL-terminated UTF-16 string.
+///
+/// # Safety
+/// `p` must be null or point to a NUL-terminated wide string.
+unsafe fn wide_to_string(p: *const u16) -> String {
+    if p.is_null() {
+        return String::new();
+    }
+    let mut len = 0usize;
+    while *p.add(len) != 0 {
+        len += 1;
+    }
+    String::from_utf16_lossy(std::slice::from_raw_parts(p, len))
+}
+
+/// Whether Windows considers the adapter real hardware (or at least something with a
+/// physical connector). `None` when Windows cannot tell.
+fn is_hardware(luid: NET_LUID_LH) -> Option<bool> {
+    // Bits of MIB_IF_ROW2.InterfaceAndOperStatusFlags.
+    const HARDWARE_INTERFACE: u8 = 1 << 0;
+    const CONNECTOR_PRESENT: u8 = 1 << 2;
+    // SAFETY: the row is plain data; GetIfEntry2 only needs the LUID filled in.
+    unsafe {
+        let mut row: MIB_IF_ROW2 = std::mem::zeroed();
+        row.InterfaceLuid = luid;
+        if GetIfEntry2(&mut row) != 0 {
+            return None;
+        }
+        let flags = row.InterfaceAndOperStatusFlags._bitfield;
+        Some(flags & (HARDWARE_INTERFACE | CONNECTOR_PRESENT) != 0)
+    }
+}
+
+/// Current IPv4 packet size limit of an interface.
+pub fn ipv4_mtu(if_index: u32) -> Option<u32> {
+    // SAFETY: the row is initialised by the API before the lookup key is set.
+    unsafe {
+        let mut row: MIB_IPINTERFACE_ROW = std::mem::zeroed();
+        InitializeIpInterfaceEntry(&mut row);
+        row.Family = AF_INET;
+        row.InterfaceIndex = if_index;
+        (GetIpInterfaceEntry(&mut row) == 0).then_some(row.NlMtu)
+    }
+}
+
+/// Whether the adapter with this display name gets its IPv4 address automatically.
+/// `None` if there is no such active adapter.
+pub fn is_ipv4_automatic(name: &str) -> Option<bool> {
+    list_adapters().into_iter().find(|a| a.name == name).map(|a| a.ipv4_automatic)
 }
 
 pub fn list_adapters() -> Vec<RawAdapter> {
@@ -60,18 +116,21 @@ pub fn list_adapters() -> Vec<RawAdapter> {
         while !cur.is_null() {
             let a = &*cur;
             if a.OperStatus as i32 == IF_OPER_STATUS_UP {
-                let mut len = 0usize;
-                while *a.FriendlyName.add(len) != 0 {
-                    len += 1;
-                }
-                let name = String::from_utf16_lossy(std::slice::from_raw_parts(a.FriendlyName, len));
-
+                let flags = a.Anonymous2.Flags;
+                let v4_index = a.Anonymous1.Anonymous.IfIndex;
                 let mut adapter = RawAdapter {
-                    name,
-                    index: a.Ipv6IfIndex,
+                    name: wide_to_string(a.FriendlyName),
+                    description: wide_to_string(a.Description),
+                    index: if a.Ipv6IfIndex != 0 { a.Ipv6IfIndex } else { v4_index },
                     v4: Vec::new(),
-                    v6_link_local: None,
+                    v6_link_local: Vec::new(),
                     has_gateway: !a.FirstGatewayAddress.is_null(),
+                    mtu: ipv4_mtu(v4_index).or(Some(a.Mtu)),
+                    if_type: a.IfType,
+                    is_tunnel: a.TunnelType != 0,
+                    is_hardware: is_hardware(a.Luid),
+                    ip_enabled: flags & (IP_ADAPTER_IPV4_ENABLED | IP_ADAPTER_IPV6_ENABLED) != 0,
+                    ipv4_automatic: flags & IP_ADAPTER_DHCP_ENABLED != 0,
                 };
 
                 let mut u = a.FirstUnicastAddress;
@@ -89,8 +148,8 @@ pub fn list_adapters() -> Vec<RawAdapter> {
                         } else if family == AF_INET6 {
                             let sa = ua.Address.lpSockaddr as *const SOCKADDR_IN6;
                             let ip = Ipv6Addr::from((*sa).sin6_addr.u.Byte);
-                            if is_v6_link_local(&ip) && adapter.v6_link_local.is_none() {
-                                adapter.v6_link_local = Some(ip);
+                            if is_v6_link_local(&ip) {
+                                adapter.v6_link_local.push(ip);
                             }
                         }
                     }
@@ -102,4 +161,22 @@ pub fn list_adapters() -> Vec<RawAdapter> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Read-only: every active adapter with what the driver reports, for comparison with
+    /// `Get-NetAdapter`. Run with `-- --nocapture`.
+    #[test]
+    fn print_raw_adapters() {
+        for a in list_adapters() {
+            println!(
+                "{:<28} [{}] type={} tunnel={} hw={:?} gw={} mtu={:?} auto={} ip_enabled={} v4={:?}",
+                a.name, a.description, a.if_type, a.is_tunnel, a.is_hardware, a.has_gateway, a.mtu,
+                a.ipv4_automatic, a.ip_enabled, a.v4
+            );
+        }
+    }
 }

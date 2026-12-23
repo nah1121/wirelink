@@ -1,634 +1,429 @@
-use crate::config::{AppConfig, DEFAULT_DISCOVERY_PORT};
+//! What the interface can ask for. Everything that may take time is async or on another thread.
+
+use crate::config::{lock, DuplicatePolicy, KnownDevice, SettingsPatch};
 use crate::error::{Result, WireLinkError};
 use crate::network::diagnostics::{build_diagnostics, DiagnosticReport};
 use crate::network::discovery::PeerInfo;
-use crate::privilege::apply_cable_optimizations;
-use crate::protocol::client::{browse_remote, mkdir_remote, new_send_job, pull_file, push_file, send_control, send_text_remote};
-use crate::protocol::frames::{BatchInfo, ControlAction, ControlTarget, RemoteEntry};
+use crate::protocol::frames::RemoteEntry;
+use crate::transfer::approvals::IncomingRequest;
+use crate::transfer::engine::{Engine, ReceivedText};
 use crate::transfer::history::HistoryEntry;
-use crate::security::pairing;
-use crate::transfer::manager::{TransferDirection, TransferJob, TransferManager, TransferStatus};
-use crate::AppState;
-use serde::Serialize;
-use std::path::PathBuf;
-use std::sync::Arc;
+use crate::transfer::store::{BatchView, FilesPage, Root};
+use crate::{RecentLog, StartNotes};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, State};
-use walkdir::WalkDir;
+use tauri_plugin_opener::OpenerExt;
 
-#[derive(Debug, Clone, Serialize)]
-pub struct PairingPrompt {
-    pub peer_id: String,
-    pub peer_name: String,
-    pub ip: String,
-    pub fingerprint_sha256: String,
-    pub fingerprint_short: String,
-    pub pin: String,
+type Eng<'a> = State<'a, Arc<Engine>>;
+
+fn fail<T>(m: impl Into<String>) -> Result<T> {
+    Err(WireLinkError::Protocol(m.into()))
 }
 
-#[tauri::command]
-pub fn get_diagnostics(state: State<'_, AppState>) -> Result<DiagnosticReport> {
-    let cfg = state.config.lock().map_err(|_| WireLinkError::Protocol("Lock error".into()))?;
-    Ok(build_diagnostics(&cfg))
+/// Run something that blocks (disk, UAC prompts) without freezing the app.
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Result<T> {
+    tauri::async_runtime::spawn_blocking(f).await.map_err(|e| WireLinkError::Protocol(format!("Something went wrong: {e}")))
 }
 
-#[tauri::command]
-pub fn get_peers(state: State<'_, AppState>) -> Result<Vec<PeerInfo>> {
-    let map = state.peers.lock().map_err(|_| WireLinkError::Protocol("Lock error".into()))?;
-    Ok(map.values().cloned().collect())
+#[derive(Serialize)]
+pub struct SettingsView {
+    device_name: String,
+    shared_dir: String,
+    shared_warning: Option<String>,
+    download_dir: String,
+    auto_accept: bool,
+    duplicate_policy: DuplicatePolicy,
+    history_enabled: bool,
+    start_with_windows: bool,
+    close_to_tray: bool,
+    notifications: bool,
+    onboarded: bool,
 }
 
-#[tauri::command]
-pub fn get_config(state: State<'_, AppState>) -> Result<AppConfig> {
-    let cfg = state.config.lock().map_err(|_| WireLinkError::Protocol("Lock error".into()))?;
-    Ok(cfg.clone())
+fn settings(e: &Engine) -> SettingsView {
+    let c = lock(&e.cfg);
+    SettingsView {
+        device_name: c.device_name.clone(),
+        shared_dir: c.shared_dir.clone(),
+        shared_warning: c.shared_warning(),
+        download_dir: c.download_dir.clone(),
+        auto_accept: c.auto_accept,
+        duplicate_policy: c.duplicate_policy,
+        history_enabled: c.history_enabled,
+        start_with_windows: c.start_with_windows,
+        close_to_tray: c.close_to_tray,
+        notifications: c.notifications,
+        onboarded: c.onboarded,
+    }
 }
 
-#[tauri::command]
-pub fn save_config(app: AppHandle, state: State<'_, AppState>, config: AppConfig) -> Result<AppConfig> {
-    std::fs::create_dir_all(&config.shared_dir)?;
-    std::fs::create_dir_all(&config.download_dir)?;
-    // Change the system setting first so a failure leaves the saved settings untouched.
-    crate::desktop::apply_autostart(&app, config.start_with_windows).map_err(|e| {
-        WireLinkError::Protocol(format!("Could not change \"start with Windows\": {e}"))
-    })?;
-    config.save()?;
-    state.history.set_enabled(config.history_enabled);
-    let mut guard = state.config.lock().map_err(|_| WireLinkError::Protocol("Lock error".into()))?;
-    *guard = config.clone();
-    Ok(config)
-}
-
-#[tauri::command]
-pub fn apply_privilege_optimizations(
-    state: State<'_, AppState>,
-    interface_name: String,
-) -> Result<Vec<String>> {
-    let (mtu, port, elevated_mode) = {
-        let cfg = state.config.lock().map_err(|_| WireLinkError::Protocol("Lock error".into()))?;
-        (cfg.target_usb4_mtu, cfg.listen_port, cfg.elevated_mode)
-    };
-    Ok(apply_cable_optimizations(
-        &interface_name,
-        mtu,
-        port,
-        DEFAULT_DISCOVERY_PORT,
-        elevated_mode,
-    ))
-}
-
-/// Compute the deterministic 6-digit SAS PIN shared by both PCs before trusting.
-#[tauri::command]
-pub fn request_pairing_info(state: State<'_, AppState>, peer_id: String) -> Result<PairingPrompt> {
-    let peer = find_peer(&state, &peer_id)?;
-    let my_fp = &state.identity.fingerprint_sha256;
-    let pin = pairing::derive_pairing_pin(my_fp, &peer.fingerprint_sha256);
-    let short = peer.fingerprint_sha256.chars().take(16).collect::<String>();
-    Ok(PairingPrompt {
-        peer_id: peer.device_id,
-        peer_name: peer.device_name,
-        ip: peer.ip,
-        fingerprint_sha256: peer.fingerprint_sha256,
-        fingerprint_short: short,
-        pin,
-    })
-}
-
-#[tauri::command]
-pub fn trust_peer(
-    app: AppHandle,
-    state: State<'_, AppState>,
+#[derive(Clone, Serialize)]
+pub struct DeviceView {
     device_id: String,
-    fingerprint_sha256: String,
-) -> Result<()> {
+    #[serde(flatten)]
+    info: KnownDevice,
+}
+
+/// Paired computers, whether or not they are connected.
+pub fn devices(e: &Engine) -> Vec<DeviceView> {
+    let c = lock(&e.cfg);
+    let mut v: Vec<DeviceView> =
+        c.trusted_peers.keys().map(|id| DeviceView { device_id: id.clone(), info: c.device(id) }).collect();
+    v.sort_by_key(|d| (d.info.name.to_lowercase(), d.device_id.clone()));
+    v
+}
+
+pub fn peers(e: &Engine) -> Vec<PeerInfo> {
+    let mut v: Vec<PeerInfo> = lock(&e.peers).values().cloned().collect();
+    v.sort_by_key(|p| (!p.trusted, p.device_name.to_lowercase(), p.device_id.clone()));
+    v
+}
+
+#[derive(Serialize)]
+pub struct Snapshot {
+    version: String,
+    os: &'static str,
+    settings: SettingsView,
+    devices: Vec<DeviceView>,
+    peers: Vec<PeerInfo>,
+    transfers: Vec<BatchView>,
+    requests: Vec<IncomingRequest>,
+    texts: Vec<ReceivedText>,
+    notes: Vec<String>,
+}
+
+/// Everything the interface needs when it starts or reloads.
+#[tauri::command]
+pub fn snapshot(app: AppHandle, e: Eng, notes: State<StartNotes>) -> Snapshot {
+    Snapshot {
+        version: app.package_info().version.to_string(),
+        os: std::env::consts::OS,
+        settings: settings(&e),
+        devices: devices(&e),
+        peers: peers(&e),
+        transfers: e.store.views(),
+        requests: e.approvals.open(),
+        texts: lock(&e.texts).clone(),
+        notes: std::mem::take(&mut *lock(&notes.0)),
+    }
+}
+
+#[tauri::command]
+pub async fn get_diagnostics(e: Eng<'_>) -> Result<DiagnosticReport> {
+    let error = lock(&e.listener_error).clone();
+    blocking(move || build_diagnostics(error)).await
+}
+
+#[tauri::command]
+pub async fn update_settings(app: AppHandle, e: Eng<'_>, patch: SettingsPatch) -> Result<SettingsView> {
+    if let Some(want) = patch.start_with_windows {
+        if let Err(err) = crate::desktop::apply_autostart(&app, want) {
+            return fail(format!("Could not change starting at sign-in: {err}"));
+        }
+    }
+    let history = patch.history_enabled;
+    lock(&e.cfg).apply(patch)?;
+    if let Some(on) = history {
+        e.history.set_enabled(on);
+    }
+    Ok(settings(&e))
+}
+
+// ---- computers ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+pub struct DevicePatch {
+    auto_accept: Option<bool>,
+    allow_browse: Option<bool>,
+    mark_downloads: Option<bool>,
+}
+
+#[tauri::command]
+pub async fn update_device(e: Eng<'_>, device_id: String, patch: DevicePatch) -> Result<Vec<DeviceView>> {
     {
-        let mut cfg = state.config.lock().map_err(|_| WireLinkError::Protocol("Lock error".into()))?;
-        pairing::trust_peer(&mut cfg, device_id.clone(), fingerprint_sha256)?;
-    }
-    let updated = {
-        let mut map = state.peers.lock().map_err(|_| WireLinkError::Protocol("Lock error".into()))?;
-        if let Some(p) = map.get_mut(&device_id) {
-            p.trusted = true;
+        let mut c = lock(&e.cfg);
+        let mut next = c.clone();
+        if !next.trusted_peers.contains_key(&device_id) {
+            return fail("This computer is no longer paired.");
         }
-        map.values().cloned().collect::<Vec<_>>()
-    };
-    let _ = app.emit("peers-updated", updated);
-    Ok(())
+        let d = next.known_devices.entry(device_id).or_default();
+        d.auto_accept = patch.auto_accept.unwrap_or(d.auto_accept);
+        d.allow_browse = patch.allow_browse.unwrap_or(d.allow_browse);
+        d.mark_downloads = patch.mark_downloads.unwrap_or(d.mark_downloads);
+        next.save_everywhere()?;
+        *c = next;
+    }
+    Ok(devices(&e))
 }
 
 #[tauri::command]
-pub fn remove_trusted_peer(state: State<'_, AppState>, device_id: String) -> Result<()> {
-    let mut cfg = state.config.lock().map_err(|_| WireLinkError::Protocol("Lock error".into()))?;
-    pairing::remove_peer(&mut cfg, &device_id)
+pub async fn remove_device(e: Eng<'_>, device_id: String) -> Result<()> {
+    e.forget_peer(&device_id)
 }
 
 #[tauri::command]
-pub async fn browse_remote_dir(
-    state: State<'_, AppState>,
-    peer_id: String,
-    relative_path: String,
-) -> Result<Vec<RemoteEntry>> {
-    let peer = find_peer(&state, &peer_id)?;
-    browse_remote(&peer, &relative_path).await
+pub async fn start_pairing(e: Eng<'_>, device_id: String) -> Result<String> {
+    let peer = lock(&e.peers).get(&device_id).cloned();
+    match peer {
+        Some(p) => crate::protocol::pairing::start(&e, p),
+        None => fail("That computer is not connected any more. Check the cable."),
+    }
 }
 
 #[tauri::command]
-pub async fn create_remote_dir(
-    state: State<'_, AppState>,
-    peer_id: String,
-    relative_path: String,
-) -> Result<()> {
-    let peer = find_peer(&state, &peer_id)?;
-    mkdir_remote(&peer, &relative_path).await
+pub fn respond_pairing(e: Eng, session_id: String, accept: bool) -> bool {
+    e.pairing.respond(&session_id, accept)
 }
 
-fn emitter(app: &AppHandle) -> Arc<dyn Fn(Vec<TransferJob>) + Send + Sync> {
-    let app = app.clone();
-    Arc::new(move |jobs: Vec<TransferJob>| {
-        let _ = app.emit("transfers-updated", jobs);
-    })
+// ---- files -------------------------------------------------------------------------------
+
+#[tauri::command]
+pub async fn browse(e: Eng<'_>, device_id: String, path: String) -> Result<Vec<RemoteEntry>> {
+    e.browse(&device_id, &path).await
 }
 
-/// What to send and where it goes on the other PC.
-#[derive(Clone)]
-pub struct SendTask {
-    pub peer_id: String,
-    pub local_path: PathBuf,
-    pub remote_subdir: String,
+#[tauri::command]
+pub async fn make_folder(e: Eng<'_>, device_id: String, path: String) -> Result<()> {
+    e.mkdir(&device_id, &path).await
 }
 
-/// Expand files and folders into individual (file, destination folder) pairs.
-/// Folders keep their structure under the folder's own name.
-fn expand_paths(paths: &[PathBuf], remote_subdir: &str) -> Result<Vec<(PathBuf, String)>> {
-    let join = |base: &str, extra: &str| -> String {
-        match (base.trim_matches('/'), extra.trim_matches('/')) {
-            ("", e) => e.to_string(),
-            (b, "") => b.to_string(),
-            (b, e) => format!("{b}/{e}"),
-        }
-    };
-    let mut out = Vec::new();
-    for path in paths {
-        if path.is_dir() {
-            let name = path
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_else(|| "folder".into());
-            let base = join(remote_subdir, &name);
-            for entry in WalkDir::new(path).into_iter().filter_map(|e| e.ok()) {
-                let p = entry.path();
-                if !p.is_file() {
-                    continue;
-                }
-                let Ok(rel) = p.strip_prefix(path) else { continue };
-                let parent = rel
-                    .parent()
-                    .map(|x| x.to_string_lossy().replace('\\', "/"))
-                    .unwrap_or_default();
-                out.push((p.to_path_buf(), join(&base, &parent)));
-            }
-        } else if path.is_file() {
-            out.push((path.clone(), remote_subdir.trim_matches('/').to_string()));
-        } else {
-            return Err(WireLinkError::Protocol(format!("Not found: {}", path.display())));
-        }
-    }
-    if out.is_empty() {
-        return Err(WireLinkError::Protocol("Nothing to send (the folder has no files)".into()));
-    }
-    Ok(out)
+/// `dest`: folder below the other computer's download folder; empty for the folder itself.
+#[tauri::command]
+pub async fn send_paths(e: Eng<'_>, device_id: String, paths: Vec<PathBuf>, dest: Option<String>, label: Option<String>) -> Result<String> {
+    e.send(&device_id, paths, dest.unwrap_or_default(), label)
 }
 
-fn batch_label(paths: &[PathBuf]) -> String {
-    match paths {
-        [one] => one
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_else(|| "item".into()),
-        many => format!("{} items", many.len()),
+#[tauri::command]
+pub async fn download(e: Eng<'_>, device_id: String, items: Vec<RemoteEntry>) -> Result<String> {
+    e.download(&device_id, items)
+}
+
+#[tauri::command]
+pub async fn pause_transfer(e: Eng<'_>, id: String) -> Result<()> {
+    e.stop(&id, false).await
+}
+
+#[tauri::command]
+pub async fn cancel_transfer(e: Eng<'_>, id: String) -> Result<()> {
+    e.stop(&id, true).await
+}
+
+/// Resume and retry both continue on the same card.
+#[tauri::command]
+pub async fn resume_transfer(e: Eng<'_>, id: String) -> Result<()> {
+    e.resume(&id).await
+}
+
+#[tauri::command]
+pub fn remove_transfer(e: Eng, id: String) -> bool {
+    e.store.remove(&id)
+}
+
+#[tauri::command]
+pub fn clear_finished(e: Eng) {
+    e.store.clear_finished()
+}
+
+#[tauri::command]
+pub async fn transfer_files(e: Eng<'_>, id: String, only_failed: bool, offset: usize, limit: usize) -> Result<FilesPage> {
+    match e.store.files(&id, only_failed, offset, limit) {
+        Some(p) => Ok(p),
+        None => fail("That transfer is no longer in the list."),
     }
 }
 
-/// Queue every file as a job (shown at once as "Queued"), then send them one after another
-/// in the background. The receiver is asked once for the whole batch.
-fn enqueue_send(
-    app: &AppHandle,
-    state: &State<'_, AppState>,
-    peer: PeerInfo,
-    peer_id: String,
-    items: Vec<(PathBuf, String)>,
-    label: String,
-) -> Result<Vec<TransferJob>> {
-    let mut jobs = Vec::new();
-    let mut total_bytes = 0u64;
-    for (path, subdir) in &items {
-        let job = new_send_job(&peer.device_name, path, subdir)?;
-        if state.transfers.has_unfinished(&peer.device_name, &job.relative_path, TransferDirection::Send, None) {
-            return Err(WireLinkError::Protocol(format!(
-                "{} is already in the transfer list. Resume or cancel it first.",
-                job.file_name
-            )));
-        }
-        total_bytes += job.total_bytes;
-        state.transfers.upsert(job.clone());
-        if let Ok(mut t) = state.send_tasks.lock() {
-            t.insert(
-                job.id.clone(),
-                SendTask { peer_id: peer_id.clone(), local_path: path.clone(), remote_subdir: subdir.clone() },
-            );
-        }
-        jobs.push(job);
-    }
-    let on_tx = emitter(app);
-    on_tx(state.transfers.list());
+#[tauri::command]
+pub fn respond_incoming(e: Eng, request_id: String, accept: bool) -> bool {
+    e.approvals.respond(&request_id, accept)
+}
 
-    let batch = BatchInfo {
-        id: uuid::Uuid::new_v4().to_string(),
-        label,
-        file_count: jobs.len() as u32,
-        total_bytes,
-    };
-    let queue: Vec<(String, PathBuf)> =
-        jobs.iter().zip(items.iter()).map(|(j, (p, _))| (j.id.clone(), p.clone())).collect();
-    let transfers = state.transfers.clone();
-    tauri::async_runtime::spawn(async move {
-        run_send_queue(peer, queue, batch, transfers, on_tx).await;
+#[tauri::command]
+pub async fn send_text(e: Eng<'_>, device_id: String, text: String) -> Result<()> {
+    e.send_text(&device_id, &text).await
+}
+
+#[tauri::command]
+pub fn dismiss_text(e: Eng, id: String) {
+    lock(&e.texts).retain(|t| t.id != id);
+}
+
+/// Things that would run when opened. These are only shown in their folder.
+fn may_run(p: &Path) -> bool {
+    const RUNS: &[&str] = &[
+        "exe", "com", "bat", "cmd", "msi", "msix", "appx", "appinstaller", "application", "scr", "pif", "ps1", "psm1",
+        "vbs", "vbe", "js", "jse", "wsf", "wsh", "hta", "cpl", "msc", "jar", "lnk", "url", "reg", "inf", "scf", "gadget",
+        "chm", "iso", "img", "vhd", "vhdx", "library-ms", "settingcontent-ms", "sh", "bash", "zsh", "command", "tool",
+        "app", "pkg", "dmg", "workflow", "terminal", "action", "scpt", "applescript", "desktop", "run", "appimage",
+        "deb", "rpm", "flatpakref", "py", "pyw", "pl", "rb", "webloc", "inetloc", "fileloc", "docm", "xlsm", "pptm",
+        "xll", "one", "theme", "diagcab", "msp", "mst", "ade", "adp", "mdb", "accde",
+    ];
+    if let Some(x) = p.extension() {
+        return RUNS.contains(&x.to_string_lossy().to_lowercase().as_str());
+    }
+    #[cfg(unix)]
+    if p.is_file() {
+        use std::os::unix::fs::PermissionsExt;
+        return p.metadata().map(|m| m.permissions().mode() & 0o111 != 0).unwrap_or(true);
+    }
+    false
+}
+
+/// Open a received item or show it in its folder. The path is looked up here, so the interface
+/// can only ever name things WireLink itself saved.
+#[tauri::command]
+pub async fn open_saved(app: AppHandle, e: Eng<'_>, id: String, file_id: Option<String>, reveal: bool) -> Result<()> {
+    let from_list = e.store.get(&id, |b| match &file_id {
+        Some(f) => b.files.iter().find(|x| &x.id == f).and_then(|x| x.saved_path.clone()),
+        None => b.saved_path.clone(),
     });
-    Ok(jobs)
-}
-
-async fn run_send_queue(
-    peer: PeerInfo,
-    queue: Vec<(String, PathBuf)>,
-    batch: BatchInfo,
-    transfers: TransferManager,
-    on_tx: Arc<dyn Fn(Vec<TransferJob>) + Send + Sync>,
-) {
-    let mut declined = false;
-    for (job_id, path) in queue {
-        if transfers.is_stopped(&job_id) {
-            continue; // cancelled or paused while still queued
-        }
-        // Claims the job; skipped if a retry already took it over.
-        let Some(_run) = transfers.try_begin(&job_id) else { continue };
-        if declined {
-            transfers.mark_declined(&job_id, format!("{} declined the transfer", peer.device_name));
-            on_tx(transfers.list());
-            continue;
-        }
-        let result = push_file(
-            peer.clone(),
-            &path,
-            &job_id,
-            transfers.clone(),
-            on_tx.clone(),
-            Some(batch.clone()),
-        )
-        .await;
-        if matches!(result, Err(WireLinkError::Declined(_))) {
-            declined = true; // do not keep knocking for every remaining file
-        }
-    }
-}
-
-/// Send any mix of files and folders (also used for drag and drop).
-#[tauri::command]
-pub async fn send_paths(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    peer_id: String,
-    paths: Vec<String>,
-    remote_subdir: String,
-) -> Result<Vec<TransferJob>> {
-    let peer = find_peer(&state, &peer_id)?;
-    let paths: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
-    let items = expand_paths(&paths, &remote_subdir)?;
-    enqueue_send(&app, &state, peer, peer_id, items, batch_label(&paths))
-}
-
-#[tauri::command]
-pub async fn send_files(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    peer_id: String,
-    file_paths: Vec<String>,
-    remote_subdir: String,
-) -> Result<Vec<TransferJob>> {
-    send_paths(app, state, peer_id, file_paths, remote_subdir).await
-}
-
-#[tauri::command]
-pub async fn send_folder(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    peer_id: String,
-    folder_path: String,
-    remote_subdir: String,
-) -> Result<Vec<TransferJob>> {
-    send_paths(app, state, peer_id, vec![folder_path], remote_subdir).await
-}
-
-fn peer_by_name(state: &AppState, name: &str) -> Result<PeerInfo> {
-    let map = state.peers.lock().map_err(|_| WireLinkError::Protocol("Lock error".into()))?;
-    map.values()
-        .find(|p| p.device_name == name)
-        .cloned()
-        .ok_or_else(|| WireLinkError::PeerNotFound(name.to_string()))
-}
-
-/// Which job id the other PC knows this transfer by, and which end it is.
-fn remote_handle(job: &TransferJob) -> Option<(String, ControlTarget)> {
-    match (&job.remote_id, job.direction) {
-        (Some(rid), _) => Some((rid.clone(), ControlTarget::Sender)),
-        (None, TransferDirection::Send) => Some((job.id.clone(), ControlTarget::Receiver)),
-        _ => None,
-    }
-}
-
-/// Best effort: tell the other PC, but never let an unreachable peer block the local action.
-async fn tell_peer(state: &AppState, job: &TransferJob, action: ControlAction) -> Result<()> {
-    let Some((rid, target)) = remote_handle(job) else { return Ok(()) };
-    let peer = peer_by_name(state, &job.peer_name)?;
-    match tokio::time::timeout(
-        std::time::Duration::from_millis(1500),
-        send_control(&peer, &rid, target, action),
-    )
-    .await
-    {
-        Ok(r) => r,
-        Err(_) => Err(WireLinkError::Protocol("The other PC did not answer".into())),
-    }
-}
-
-/// Continue a paused, failed, declined or cancelled transfer on the same card.
-pub async fn restart_job(app: &AppHandle, state: &AppState, transfer_id: String) -> Result<()> {
-    let job = state
-        .transfers
-        .get(&transfer_id)
-        .ok_or_else(|| WireLinkError::Protocol("That transfer is no longer in the list".into()))?;
-    if !job.can_resume {
-        return Err(WireLinkError::Protocol("This transfer cannot be restarted from here".into()));
-    }
-    let on_tx = emitter(app);
-
-    // A file the other PC is sending us: ask the sender to start it again; it reuses this card.
-    if let Some(rid) = &job.remote_id {
-        let peer = peer_by_name(state, &job.peer_name)?;
-        send_control(&peer, rid, ControlTarget::Sender, ControlAction::Resume).await?;
-        state.transfers.reset_for_retry(&transfer_id);
-        on_tx(state.transfers.list());
-        return Ok(());
-    }
-
-    let peer = peer_by_name(state, &job.peer_name)?;
-    if state
-        .transfers
-        .has_unfinished(&job.peer_name, &job.relative_path, job.direction, Some(&job.id))
-    {
-        return Err(WireLinkError::Protocol("This file is already being transferred".into()));
-    }
-    // The old task may still be closing its connection; give it a moment.
-    let mut reset = false;
-    for _ in 0..15 {
-        if state.transfers.reset_for_retry(&transfer_id) {
-            reset = true;
-            break;
-        }
-        let done = state
-            .transfers
-            .get(&transfer_id)
-            .map(|j| j.status == TransferStatus::Completed)
-            .unwrap_or(true);
-        if done {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-    }
-    if !reset {
-        return Err(WireLinkError::Protocol("This transfer cannot be restarted right now".into()));
-    }
-    on_tx(state.transfers.list());
-    let transfers = state.transfers.clone();
-
-    match job.direction {
-        TransferDirection::Send => {
-            let task = state
-                .send_tasks
-                .lock()
-                .map_err(|_| WireLinkError::Protocol("Lock error".into()))?
-                .get(&transfer_id)
-                .cloned()
-                .ok_or_else(|| WireLinkError::Protocol("Only sends can be retried".into()))?;
-            let batch = BatchInfo {
-                id: uuid::Uuid::new_v4().to_string(),
-                label: job.file_name.clone(),
-                file_count: 1,
-                total_bytes: job.total_bytes,
-            };
-            let queue = vec![(transfer_id.clone(), task.local_path.clone())];
-            tauri::async_runtime::spawn(async move {
-                run_send_queue(peer, queue, batch, transfers, on_tx).await;
-            });
-        }
-        TransferDirection::Receive => {
-            let (download_dir, policy) = {
-                let cfg = state.config.lock().map_err(|_| WireLinkError::Protocol("Lock error".into()))?;
-                (PathBuf::from(&cfg.download_dir), cfg.duplicate_policy)
-            };
-            let relative_path = job.relative_path.clone();
-            tauri::async_runtime::spawn(async move {
-                let Some(_run) = transfers.try_begin(&transfer_id) else { return };
-                let _ = pull_file(
-                    peer,
-                    &relative_path,
-                    &download_dir,
-                    policy,
-                    transfers.clone(),
-                    on_tx,
-                    Some(transfer_id.clone()),
-                )
-                .await;
-            });
-        }
-    }
-    Ok(())
-}
-
-#[tauri::command]
-pub async fn retry_transfer(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    transfer_id: String,
-) -> Result<()> {
-    restart_job(&app, &state, transfer_id).await
-}
-
-/// Stop a transfer but keep the partial file, on both PCs. Retry/Resume continues the same card.
-#[tauri::command]
-pub async fn pause_transfer(app: AppHandle, state: State<'_, AppState>, transfer_id: String) -> Result<()> {
-    let job = state
-        .transfers
-        .get(&transfer_id)
-        .filter(|j| j.can_resume)
-        .ok_or_else(|| WireLinkError::Protocol("This transfer cannot be paused".into()))?;
-    // Tell the other PC first so it records a pause rather than a dropped connection.
-    let _ = tell_peer(&state, &job, ControlAction::Pause).await;
-    state.transfers.pause(&transfer_id);
-    emitter(&app)(state.transfers.list());
-    Ok(())
-}
-
-#[tauri::command]
-pub async fn pull_remote_file(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    peer_id: String,
-    relative_path: String,
-) -> Result<TransferJob> {
-    let peer = find_peer(&state, &peer_id)?;
-    let (download_dir, policy) = {
-        let cfg = state.config.lock().map_err(|_| WireLinkError::Protocol("Lock error".into()))?;
-        (PathBuf::from(&cfg.download_dir), cfg.duplicate_policy)
+    let path = match from_list {
+        Some(p) => p,
+        None => e.history.get(&id).and_then(|h| h.saved_path),
     };
-    pull_file(peer, &relative_path, &download_dir, policy, state.transfers.clone(), emitter(&app), None).await
-}
-
-/// Recursively pull a remote folder (including empty directories) from the peer's shared folder.
-#[tauri::command]
-pub async fn pull_remote_folder(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    peer_id: String,
-    relative_path: String,
-) -> Result<Vec<TransferJob>> {
-    let peer = find_peer(&state, &peer_id)?;
-    let (download_dir, policy) = {
-        let cfg = state.config.lock().map_err(|_| WireLinkError::Protocol("Lock error".into()))?;
-        (PathBuf::from(&cfg.download_dir), cfg.duplicate_policy)
-    };
-
-    let mut stack = vec![relative_path];
-    let mut jobs = Vec::new();
-    while let Some(dir) = stack.pop() {
-        let local_target = crate::security::path_guard::resolve_safe_path(&download_dir, &dir)?;
-        std::fs::create_dir_all(&local_target)?;
-        let entries = browse_remote(&peer, &dir).await?;
-        for entry in entries {
-            if entry.is_dir {
-                stack.push(entry.relative_path);
-            } else {
-                let job = pull_file(
-                    peer.clone(),
-                    &entry.relative_path,
-                    &download_dir,
-                    policy,
-                    state.transfers.clone(),
-                    emitter(&app),
-                    None,
-                )
-                .await?;
-                jobs.push(job);
-            }
-        }
+    let Some(path) = path.map(PathBuf::from) else { return fail("There is no saved file for this transfer.") };
+    if !path.exists() {
+        return fail("The file was moved or deleted.");
     }
-    Ok(jobs)
+    let text = path.to_string_lossy().to_string();
+    let r = if reveal || may_run(&path) {
+        app.opener().reveal_item_in_dir(&path)
+    } else {
+        app.opener().open_path(text, None::<&str>)
+    };
+    r.map_err(|e| WireLinkError::Protocol(format!("Could not open it: {e}")))
+}
+
+/// `which`: "download" or "shared".
+#[tauri::command]
+pub async fn open_folder(app: AppHandle, e: Eng<'_>, which: String) -> Result<()> {
+    let dir = {
+        let c = lock(&e.cfg);
+        if which == "shared" { c.shared_dir.clone() } else { c.download_dir.clone() }
+    };
+    if !Path::new(&dir).is_dir() {
+        return fail(format!("This folder is not available: {dir}"));
+    }
+    app.opener().open_path(dir, None::<&str>).map_err(|e| WireLinkError::Protocol(format!("Could not open it: {e}")))
+}
+
+#[derive(Serialize)]
+pub struct Amount {
+    files: u64,
+    bytes: u64,
+}
+
+fn amount(list: &[(PathBuf, u64)]) -> Amount {
+    Amount { files: list.len() as u64, bytes: list.iter().map(|x| x.1).sum() }
+}
+
+/// Partial files left by transfers that are gone from the list.
+#[tauri::command]
+pub async fn leftover_files(e: Eng<'_>) -> Result<Amount> {
+    let e = e.inner().clone();
+    blocking(move || amount(&e.leftovers())).await
 }
 
 #[tauri::command]
-pub fn get_transfers(state: State<'_, AppState>) -> Result<Vec<TransferJob>> {
-    Ok(state.transfers.list())
-}
-
-/// Switch a mismatched cable adapter back to automatic IP (Windows asks for approval).
-#[tauri::command]
-pub async fn fix_adapter_ip(interface_name: String) -> Result<String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        crate::network::adapter_fix::set_adapter_automatic(&interface_name)
+pub async fn clean_leftovers(e: Eng<'_>) -> Result<Amount> {
+    let e = e.inner().clone();
+    blocking(move || {
+        let mut list = e.leftovers();
+        list.retain(|(p, _)| std::fs::remove_file(p).is_ok());
+        amount(&list)
     })
     .await
-    .map_err(|e| WireLinkError::Protocol(e.to_string()))?
+}
+
+// ---- moving to a new computer ------------------------------------------------------------
+
+#[derive(Serialize)]
+pub struct PersonalFolder {
+    name: &'static str,
+    path: String,
 }
 
 #[tauri::command]
-pub async fn send_text(state: State<'_, AppState>, peer_id: String, text: String) -> Result<()> {
-    let peer = find_peer(&state, &peer_id)?;
-    send_text_remote(&peer, &text).await
+pub fn personal_folders() -> Vec<PersonalFolder> {
+    let all = [
+        ("Documents", dirs::document_dir()),
+        ("Pictures", dirs::picture_dir()),
+        ("Desktop", dirs::desktop_dir()),
+        ("Downloads", dirs::download_dir()),
+        ("Music", dirs::audio_dir()),
+        ("Videos", dirs::video_dir()),
+    ];
+    all.into_iter()
+        .filter_map(|(name, p)| p.filter(|p| p.is_dir()).map(|p| PersonalFolder { name, path: p.to_string_lossy().into() }))
+        .collect()
 }
 
-/// The user's answer to an incoming-transfer prompt.
+/// Number and size of the files that sending `path` would copy.
 #[tauri::command]
-pub fn respond_incoming(state: State<'_, AppState>, request_id: String, accept: bool) -> Result<()> {
-    state.approvals.respond(&request_id, accept);
+pub async fn measure(path: String) -> Result<Amount> {
+    blocking(move || {
+        let root = Root { is_dir: Path::new(&path).is_dir(), path, size: 0, modified_ms: None };
+        let plan = crate::transfer::plan::plan_send(&[root], "", |_, _| {}, || false);
+        let files = plan.files.iter().filter(|f| !f.is_dir);
+        Amount { files: files.clone().count() as u64, bytes: files.map(|f| f.size).sum() }
+    })
+    .await
+}
+
+// ---- adapters ----------------------------------------------------------------------------
+
+#[tauri::command]
+pub async fn fix_adapter(interface_name: String) -> Result<String> {
+    blocking(move || crate::network::adapter_fix::set_adapter_automatic(&interface_name)).await?
+}
+
+// ---- history and support -----------------------------------------------------------------
+
+#[tauri::command]
+pub async fn get_history(e: Eng<'_>) -> Result<Vec<HistoryEntry>> {
+    Ok(e.history.list())
+}
+
+#[tauri::command]
+pub async fn clear_history(e: Eng<'_>) -> Result<()> {
+    e.history.clear();
     Ok(())
 }
 
+/// Write a text file the user can attach to a support request. No file names, no file contents.
 #[tauri::command]
-pub fn get_history(state: State<'_, AppState>) -> Result<Vec<HistoryEntry>> {
-    Ok(state.history.list())
-}
-
-#[tauri::command]
-pub fn clear_history(state: State<'_, AppState>) -> Result<()> {
-    state.history.clear();
+pub async fn save_report(app: AppHandle, e: Eng<'_>, recent: State<'_, RecentLog>, path: PathBuf) -> Result<()> {
+    let error = lock(&e.listener_error).clone();
+    let report = blocking(move || build_diagnostics(error)).await?;
+    let peers = peers(&e);
+    let states: Vec<String> = e
+        .store
+        .views()
+        .iter()
+        .map(|b| format!("{:?} {:?} files={}/{} bytes={}/{}", b.direction, b.state, b.files_done, b.file_count, b.done_bytes, b.total_bytes))
+        .collect();
+    let log: Vec<String> = lock(&recent.0).iter().cloned().collect();
+    let text = format!(
+        "WireLink {} on {} {}\n{}\n\nConnection\n{}\n\nComputers\n{}\n\nTransfers\n{}\n\nLog\n{}\n",
+        app.package_info().version,
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        sysinfo::System::long_os_version().unwrap_or_default(),
+        serde_json::to_string_pretty(&report)?,
+        serde_json::to_string_pretty(&peers)?,
+        states.join("\n"),
+        log.join("\n"),
+    );
+    std::fs::write(path, text)?;
     Ok(())
 }
 
-#[tauri::command]
-pub async fn cancel_transfer(app: AppHandle, state: State<'_, AppState>, transfer_id: String) -> Result<()> {
-    if let Some(job) = state.transfers.get(&transfer_id).filter(|j| j.can_resume) {
-        let _ = tell_peer(&state, &job, ControlAction::Cancel).await;
-    }
-    state.transfers.cancel(&transfer_id);
-    emitter(&app)(state.transfers.list());
-    Ok(())
-}
-
-fn find_peer(state: &State<'_, AppState>, peer_id: &str) -> Result<PeerInfo> {
-    let map = state.peers.lock().map_err(|_| WireLinkError::Protocol("Lock error".into()))?;
-    map.get(peer_id)
-        .cloned()
-        .ok_or_else(|| WireLinkError::PeerNotFound(peer_id.to_string()))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn folders_keep_their_structure_and_files_go_to_the_target_folder() {
-        let root = std::env::temp_dir().join(format!("wirelink_expand_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(root.join("photos/2024/trip")).unwrap();
-        std::fs::create_dir_all(root.join("photos/empty")).unwrap();
-        std::fs::write(root.join("photos/a.jpg"), b"1").unwrap();
-        std::fs::write(root.join("photos/2024/trip/b.jpg"), b"2").unwrap();
-        std::fs::write(root.join("note.txt"), b"3").unwrap();
-
-        let items = expand_paths(&[root.join("photos"), root.join("note.txt")], "inbox").unwrap();
-        let mut got: Vec<(String, String)> = items
-            .iter()
-            .map(|(p, d)| (p.file_name().unwrap().to_string_lossy().to_string(), d.clone()))
-            .collect();
-        got.sort();
-        assert_eq!(
-            got,
-            vec![
-                ("a.jpg".to_string(), "inbox/photos".to_string()),
-                ("b.jpg".to_string(), "inbox/photos/2024/trip".to_string()),
-                ("note.txt".to_string(), "inbox".to_string()),
-            ]
-        );
-        // No destination subfolder: folder lands under its own name at the top.
-        let top = expand_paths(&[root.join("photos")], "").unwrap();
-        assert!(top.iter().any(|(_, d)| d == "photos"));
-        assert!(expand_paths(&[root.join("missing")], "").is_err());
-        assert!(expand_paths(&[root.join("photos/empty")], "").is_err(), "an empty folder has nothing to send");
-        let _ = std::fs::remove_dir_all(root);
-    }
-}
+// ---- updates -----------------------------------------------------------------------------
 
 /// An update found by `check_for_update`, kept until the user chooses to install it.
 #[derive(Default)]
-pub struct PendingUpdate(pub std::sync::Mutex<Option<tauri_plugin_updater::Update>>);
+pub struct PendingUpdate(pub Mutex<Option<tauri_plugin_updater::Update>>, tokio::sync::Mutex<()>);
 
 #[derive(Debug, Clone, Serialize)]
 pub struct UpdateInfo {
@@ -649,26 +444,45 @@ pub async fn check_for_update(app: AppHandle, pending: State<'_, PendingUpdate>)
     match updater.check().await {
         Ok(Some(u)) => {
             let info = UpdateInfo { version: u.version.clone(), current: u.current_version.clone(), notes: u.body.clone() };
-            if let Ok(mut slot) = pending.0.lock() {
-                *slot = Some(u);
-            }
+            *lock(&pending.0) = Some(u);
             Ok(Some(info))
         }
         Ok(None) => Ok(None),
-        Err(e) => Err(WireLinkError::Protocol(format!("Could not check for updates: {e}"))),
+        Err(e) => {
+            log::warn!("Update check failed: {e}");
+            fail("Could not check for updates. This is the one thing WireLink needs the internet for; check your connection and try again.")
+        }
     }
 }
 
-/// Download and install the update found earlier, then restart.
+/// Download and install the update found earlier, then restart. It stays available on failure.
 #[tauri::command]
-pub async fn install_update(app: AppHandle, pending: State<'_, PendingUpdate>) -> Result<()> {
-    let update = pending.0.lock().ok().and_then(|mut s| s.take());
-    let Some(update) = update else {
-        return Err(WireLinkError::Protocol("Check for updates first".into()));
-    };
-    update
-        .download_and_install(|_, _| {}, || {})
+pub async fn install_update(app: AppHandle, e: Eng<'_>, pending: State<'_, PendingUpdate>) -> Result<()> {
+    let Some(mut update) = lock(&pending.0).clone() else { return fail("Check for updates first.") };
+    let Ok(_only_one) = pending.1.try_lock() else { return fail("The update is already being installed.") };
+    if e.store.busy() {
+        return fail("A transfer is running. Install the update when it has finished, or pause it first.");
+    }
+    // The short limit of the check must not cut off the download itself.
+    update.timeout = None;
+    let mut done = 0u64;
+    let progress = app.clone();
+    let bytes = update
+        .download(
+            move |n, total| {
+                done += n as u64;
+                let _ = progress.emit("update-progress", (done, total));
+            },
+            || {},
+        )
         .await
-        .map_err(|e| WireLinkError::Protocol(format!("Update failed: {e}")))?;
+        .map_err(|e| WireLinkError::Protocol(format!("The update could not be downloaded: {e}")))?;
+    if e.store.busy() {
+        return fail("A transfer started in the meantime. Install the update when it has finished.");
+    }
+    // On Windows the installer ends this process right away.
+    e.store.persist(true);
+    e.history.flush();
+    update.install(bytes).map_err(|e| WireLinkError::Protocol(format!("The update could not be installed: {e}")))?;
     app.restart()
 }

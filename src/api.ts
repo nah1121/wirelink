@@ -1,77 +1,107 @@
-import { invoke } from "@tauri-apps/api/core";
-import { listen, UnlistenFn } from "@tauri-apps/api/event";
+import { invoke as tauriInvoke } from "@tauri-apps/api/core";
+import { listen as tauriListen } from "@tauri-apps/api/event";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
+import { open, save } from "@tauri-apps/plugin-dialog";
 import type {
-  AppConfig,
-  DiagnosticReport,
-  HistoryEntry,
-  IncomingRequest,
-  PairingPrompt,
-  PeerInfo,
-  ReceivedText,
-  UpdateInfo,
-  RemoteEntry,
-  TransferJob,
+  Amount, Device, Diagnostics, FilesPage, HistoryEntry, RemoteEntry, Settings, Snapshot, UpdateInfo,
 } from "./types";
 
+type Invoke = <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
+type Listen = <T>(event: string, cb: (payload: T) => void) => () => void;
+
+const inApp = "__TAURI_INTERNALS__" in window;
+
+let invoke: Invoke = tauriInvoke;
+let listen: Listen = (event, cb) => {
+  let off: (() => void) | undefined;
+  let gone = false;
+  void tauriListen(event, (e) => cb(e.payload as never)).then((u) => (gone ? u() : (off = u)));
+  return () => {
+    gone = true;
+    off?.();
+  };
+};
+
+/** `npm run dev` in a normal browser shows the interface with made-up data. Never in a build. */
+export async function prepare(): Promise<void> {
+  if (import.meta.env.DEV && !inApp) {
+    const m = await import("./mock");
+    invoke = m.invoke;
+    listen = m.listen;
+  }
+}
+
+export const on: Listen = (event, cb) => listen(event, cb);
+
 export const api = {
-  getDiagnostics: () => invoke<DiagnosticReport>("get_diagnostics"),
-  getPeers: () => invoke<PeerInfo[]>("get_peers"),
-  getConfig: () => invoke<AppConfig>("get_config"),
-  saveConfig: (config: AppConfig) => invoke<AppConfig>("save_config", { config }),
-  applyPrivilegeOptimizations: (interfaceName: string) =>
-    invoke<string[]>("apply_privilege_optimizations", { interfaceName }),
-  requestPairingInfo: (peerId: string) =>
-    invoke<PairingPrompt>("request_pairing_info", { peerId }),
-  trustPeer: (deviceId: string, fingerprintSha256: string) =>
-    invoke<void>("trust_peer", { deviceId, fingerprintSha256 }),
-  removeTrustedPeer: (deviceId: string) =>
-    invoke<void>("remove_trusted_peer", { deviceId }),
-  sendFiles: (peerId: string, filePaths: string[], remoteSubdir?: string) =>
-    invoke<TransferJob[]>("send_files", {
-      peerId,
-      filePaths,
-      remoteSubdir: remoteSubdir ?? "",
-    }),
-  sendPaths: (peerId: string, paths: string[], remoteSubdir?: string) =>
-    invoke<TransferJob[]>("send_paths", { peerId, paths, remoteSubdir: remoteSubdir ?? "" }),
-  retryTransfer: (transferId: string) => invoke<void>("retry_transfer", { transferId }),
-  pauseTransfer: (transferId: string) => invoke<void>("pause_transfer", { transferId }),
-  sendFolder: (peerId: string, folderPath: string, remoteSubdir?: string) =>
-    invoke<TransferJob[]>("send_folder", {
-      peerId,
-      folderPath,
-      remoteSubdir: remoteSubdir ?? "",
-    }),
-  browseRemoteDir: (peerId: string, relativePath: string) =>
-    invoke<RemoteEntry[]>("browse_remote_dir", { peerId, relativePath }),
-  pullRemoteFile: (peerId: string, relativePath: string) =>
-    invoke<TransferJob>("pull_remote_file", { peerId, relativePath }),
-  pullRemoteFolder: (peerId: string, relativePath: string) =>
-    invoke<TransferJob[]>("pull_remote_folder", { peerId, relativePath }),
-  createRemoteDir: (peerId: string, relativePath: string) =>
-    invoke<void>("create_remote_dir", { peerId, relativePath }),
-  getTransfers: () => invoke<TransferJob[]>("get_transfers"),
-  fixAdapterIp: (interfaceName: string) =>
-    invoke<string>("fix_adapter_ip", { interfaceName }),
-  cancelTransfer: (transferId: string) =>
-    invoke<void>("cancel_transfer", { transferId }),
-  respondIncoming: (requestId: string, accept: boolean) =>
-    invoke<void>("respond_incoming", { requestId, accept }),
-  sendText: (peerId: string, text: string) => invoke<void>("send_text", { peerId, text }),
-  onTextReceived: (cb: (t: ReceivedText) => void): Promise<UnlistenFn> =>
-    listen<ReceivedText>("text-received", (e) => cb(e.payload)),
+  snapshot: () => invoke<Snapshot>("snapshot"),
+  diagnostics: () => invoke<Diagnostics>("get_diagnostics"),
+  updateSettings: (patch: Partial<Settings>) => invoke<Settings>("update_settings", { patch }),
+  updateDevice: (deviceId: string, patch: Partial<Device>) => invoke<Device[]>("update_device", { deviceId, patch }),
+  removeDevice: (deviceId: string) => invoke<void>("remove_device", { deviceId }),
+  startPairing: (deviceId: string) => invoke<string>("start_pairing", { deviceId }),
+  respondPairing: (sessionId: string, accept: boolean) => invoke<boolean>("respond_pairing", { sessionId, accept }),
+  browse: (deviceId: string, path: string) => invoke<RemoteEntry[]>("browse", { deviceId, path }),
+  makeFolder: (deviceId: string, path: string) => invoke<void>("make_folder", { deviceId, path }),
+  sendPaths: (deviceId: string, paths: string[], dest?: string, label?: string) =>
+    invoke<string>("send_paths", { deviceId, paths, dest, label }),
+  download: (deviceId: string, items: RemoteEntry[]) => invoke<string>("download", { deviceId, items }),
+  pause: (id: string) => invoke<void>("pause_transfer", { id }),
+  cancel: (id: string) => invoke<void>("cancel_transfer", { id }),
+  resume: (id: string) => invoke<void>("resume_transfer", { id }),
+  removeTransfer: (id: string) => invoke<boolean>("remove_transfer", { id }),
+  clearFinished: () => invoke<void>("clear_finished"),
+  transferFiles: (id: string, onlyFailed: boolean, offset: number, limit: number) =>
+    invoke<FilesPage>("transfer_files", { id, onlyFailed, offset, limit }),
+  respondIncoming: (requestId: string, accept: boolean) => invoke<boolean>("respond_incoming", { requestId, accept }),
+  sendText: (deviceId: string, text: string) => invoke<void>("send_text", { deviceId, text }),
+  dismissText: (id: string) => invoke<void>("dismiss_text", { id }),
+  openSaved: (id: string, reveal: boolean, fileId?: string) => invoke<void>("open_saved", { id, fileId, reveal }),
+  openFolder: (which: "download" | "shared") => invoke<void>("open_folder", { which }),
+  leftovers: () => invoke<Amount>("leftover_files"),
+  cleanLeftovers: () => invoke<Amount>("clean_leftovers"),
+  personalFolders: () => invoke<{ name: string; path: string }[]>("personal_folders"),
+  measure: (path: string) => invoke<Amount>("measure", { path }),
+  fixAdapter: (interfaceName: string) => invoke<string>("fix_adapter", { interfaceName }),
+  history: () => invoke<HistoryEntry[]>("get_history"),
+  clearHistory: () => invoke<void>("clear_history"),
+  saveReport: (path: string) => invoke<void>("save_report", { path }),
   checkForUpdate: () => invoke<UpdateInfo | null>("check_for_update"),
   installUpdate: () => invoke<void>("install_update"),
-  getHistory: () => invoke<HistoryEntry[]>("get_history"),
-  clearHistory: () => invoke<void>("clear_history"),
-  onIncomingRequest: (cb: (r: IncomingRequest) => void): Promise<UnlistenFn> =>
-    listen<IncomingRequest>("incoming-request", (e) => cb(e.payload)),
-  onIncomingClosed: (cb: (requestId: string) => void): Promise<UnlistenFn> =>
-    listen<string>("incoming-closed", (e) => cb(e.payload)),
-  onTransfersUpdated: (cb: (jobs: TransferJob[]) => void): Promise<UnlistenFn> =>
-    listen<TransferJob[]>("transfers-updated", (e) => cb(e.payload)),
-  onPeersUpdated: (cb: (peers: PeerInfo[]) => void): Promise<UnlistenFn> =>
-    listen<PeerInfo[]>("peers-updated", (e) => cb(e.payload)),
-  onDiagnosticsUpdated: (cb: (report: DiagnosticReport) => void): Promise<UnlistenFn> =>
-    listen<DiagnosticReport>("diagnostics-updated", (e) => cb(e.payload)),
 };
+
+/** System pickers. Empty when the user cancels. */
+export async function pickFiles(): Promise<string[]> {
+  if (!inApp) return ["C:\\Users\\me\\Documents\\Budget.xlsx"];
+  const r = await open({ multiple: true, title: "Choose files to send" });
+  return r === null ? [] : Array.isArray(r) ? r : [r];
+}
+
+export async function pickFolder(title: string): Promise<string | null> {
+  if (!inApp) return "D:\\Files";
+  const r = await open({ directory: true, title });
+  return typeof r === "string" ? r : null;
+}
+
+export async function pickReportPath(): Promise<string | null> {
+  if (!inApp) return "report.txt";
+  return save({ defaultPath: "wirelink-report.txt", filters: [{ name: "Text", extensions: ["txt"] }] });
+}
+
+export type DropEvent = { type: "over" } | { type: "leave" } | { type: "drop"; paths: string[] };
+
+export function onFileDrop(cb: (e: DropEvent) => void): () => void {
+  if (!inApp) return () => {};
+  let off: (() => void) | undefined;
+  let gone = false;
+  void getCurrentWebview()
+    .onDragDropEvent(({ payload: p }) => {
+      if (p.type === "drop") cb({ type: "drop", paths: p.paths });
+      else cb({ type: p.type === "leave" ? "leave" : "over" });
+    })
+    .then((u) => (gone ? u() : (off = u)));
+  return () => {
+    gone = true;
+    off?.();
+  };
+}
