@@ -1,5 +1,7 @@
 # WireLink — Complete End-to-End Engineering Specification
 
+> This is the original plan from before the first version. Version 0.3 replaced parts of it, including the elevated mode, pairing and the transfer protocol. See [ARCHITECTURE.md](ARCHITECTURE.md) for how WireLink works now.
+
 **Version:** 1.0 (December 2026)
 
 **Target Platforms:** Windows 11, Linux, macOS (all 6 OS pairs)
@@ -46,7 +48,7 @@ WireLink solves this in **userspace with zero custom kernel drivers** by binding
 
 * Drive-like **Remote Folder Browse** (list directory, inspect size/modified date, pull files/folders, upload into subfolder, create folders).
 
-* Dual privilege architecture: `elevated_mode: true` for current dev/pro auto-tuning (MTU 9000, firewall rules, Linux `thunderbolt-net` auth) and `elevated_mode: false` for unelevated commercial distribution.
+* Dual privilege architecture: `elevated_mode: true` for current dev/pro auto-tuning (MTU 9000, firewall rules, Linux `thunderbolt-net` auth) and `elevated_mode: false` for unelevated distribution.
 
 * Cross-OS security by default: TLS 1.3, 6-digit SAS pairing PIN, full SHA-256 certificate pinning (TOFU), strict path sanitization, and disk-space pre-checks.
 
@@ -274,9 +276,9 @@ On every accepted TCP connection, `server.rs` verifies `peer_addr.ip()` before r
 
 * `blake3_file_hex_async` executes on `tokio::task::spawn_blocking` so hashing multi-GB files never blocks async sockets.
 
-### 9.2 Elevated (Dev/Pro) vs. Unelevated (Commercial) Mode (`privilege.rs`)
+### 9.2 Elevated (Dev/Pro) vs. Unelevated Mode (`privilege.rs`)
 
-Controlled by `AppConfig.elevated_mode` (`true` by default for dev/pro; set `false` for commercial release):
+Controlled by `AppConfig.elevated_mode` (`true` by default for dev/pro; set `false` for releases):
 
 * **Elevated mode when Admin/root:**
 
@@ -316,7 +318,7 @@ Controlled by `AppConfig.elevated_mode` (`true` by default for dev/pro; set `fal
 
 | OS | Runtime / Packaging Requirement | Signing Cost (Dec 2026) | 
 | ----- | ----- | ----- | 
-| **Windows 11** | MSVC Build Tools + WebView2. Firewall rules via `setup-windows-firewall.ps1` (or NSIS/WiX installer for commercial). | **\$0** (Microsoft Store MSIX) or **\~\$99/yr** Certum OV / **\$299/yr+** EV (orgs only). | 
+| **Windows 11** | MSVC Build Tools + WebView2. Firewall rules via `setup-windows-firewall.ps1` (or NSIS/WiX installer). | **\$0** (Microsoft Store MSIX) or **\~\$99/yr** Certum OV / **\$299/yr+** EV (orgs only). | 
 | **macOS 15+ (Sequoia/Tahoe)** | `Info.plist` must include `NSLocalNetworkUsageDescription` (already bundled) or LAN access fails silently. | **\$99/yr** Apple Developer Program (Developer ID + Notarization). | 
 | **Linux** | `libwebkit2gtk-4.1-dev`, `libssl-dev`, `libxdo-dev`, `librsvg2-dev`, `thunderbolt-net` module; open `54321/tcp` & `54322/udp` if `ufw` enabled. | **\$0** (AppImage / Flatpak / `.deb`). | 
 
@@ -358,7 +360,7 @@ Controlled by `AppConfig.elevated_mode` (`true` by default for dev/pro; set `fal
 
 7. **Linux `USB4STREAM` optional fast path:** On Linux Kernel 7.2+ hosts, add a non-IP raw ring transport over `/dev/tbstreamX` for ultra-low-latency Linux-to-Linux transfers.
 
-8. **Commercial polish:** Flip `elevated_mode: false`, add Tauri v2 signed auto-updater plugin, system tray icon, and OS installer firewall rules.
+8. **Release polish:** Flip `elevated_mode: false`, add Tauri v2 signed auto-updater plugin, system tray icon, and OS installer firewall rules.
 
 
 ## 14. Current Build State & Validation Checklist (`wirelink-final.zip`)

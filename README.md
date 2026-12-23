@@ -1,62 +1,102 @@
-# WireLink — Cross-OS Cable-Only File Transfer & Remote Browser
+# WireLink
 
-**WireLink** is a Tauri v2 + Rust application for **Windows 11, Linux, and macOS** that gives you plug-and-play, **strictly cable-only**, bidirectional file transfers and remote folder browsing over:
-- **USB-C (USB4 / Thunderbolt 3 / 4 / 5)** inter-domain links (`USB4NET`, `Thunderbolt Bridge`, `thunderbolt-net`)
-- **Direct Ethernet** (Cat5e / Cat6 / Cat6a, Auto-MDI-X — no crossover cable needed)
-- **RJ45–to–USB-A and RJ45–to–USB-C adapters** (on one or both computers)
+WireLink copies files between two computers over a cable. Plug the computers together, pair them once, and send files or whole folders in either direction. It does not need Wi-Fi, a router, an account or a cloud service.
 
-No Wi-Fi, no router, no cloud, and **no custom kernel drivers**. WireLink binds its sockets directly to the physical wired interface so traffic never leaves the cable.
+It runs on Windows 11, macOS and Linux, in any combination.
 
-## Key Features
-- **Strict Cable-Only Binding**: Filters out Wi-Fi, VPNs, loopback, and router-backed interfaces; binds discovery and TLS 1.3 transfer sockets directly to the peer-to-peer cable interface (`169.254.x.x` link-local or private direct subnet).
-- **Bidirectional Transfers + BLAKE3 Resume**: Stream files and folders both ways in fixed 1 MB chunks with BLAKE3 integrity verification and automatic `.wirelink.part` resume on disconnect.
-- **Remote Folder Browse**: Explore the connected peer's shared directory like a drive—list directories, inspect sizes/dates, download files or folders, upload into any subfolder, and create directories.
-- **Dual Privilege Mode (`elevated_mode`)**:
-  - **Elevated (Current Dev/Pro Mode)**: Automatically applies MTU `9000` tuning (fixes the Windows `62000` vs. macOS `1500` USB4 asymmetry bug), adds Windows Firewall allow rules, and checks/loads `thunderbolt-net` + device authorization on Linux.
-  - **Unelevated (Commercial Release Mode)**: Flip `elevated_mode: false` in Settings or `config.rs` and the exact same core runs with zero admin/root requirements, surfacing guided one-click user prompts instead.
-- **Security Built In**:
-  - TLS 1.3 (`rustls` + `rcgen` persisted self-signed device certificate)
-  - 6-digit Pairing PIN + SHA-256 certificate fingerprint pinning (TOFU)
-  - Strict `path_guard` rejecting `..`, absolute paths, Windows reserved names (`CON`, `PRN`, `NUL`, etc.), illegal characters, and symlink escapes
-- **Honest USB-C Diagnostics**: Detects when a USB-C cable is **charging-only** or attached to a **non-USB4 port**, and directs you to plug in a rated 40 Gbps+ USB4/TB cable or a USB-to-RJ45 Ethernet adapter.
+## What you need
 
-## Build & Run Prerequisites
-- **Node.js 20+** and **npm**
-- **Rust (stable, 1.80+)** via `rustup`
-- **Tauri v2 OS dependencies**:
-  - **Windows 11**: MSVC Build Tools + WebView2 (pre-installed on Win 11)
-  - **Linux (Debian/Ubuntu)**: `sudo apt install libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev`
-  - **macOS**: Xcode Command Line Tools (`xcode-select --install`)
+Two computers with WireLink installed, and one of these connections:
 
-### Development
+| Connection | What to check |
+| --- | --- |
+| Ethernet cable | Any normal network cable, plugged directly from one computer to the other. A crossover cable is not needed. |
+| USB-to-Ethernet adapter | Works with USB-A or USB-C adapters, on one or both computers. A good choice for laptops without a network port. |
+| USB4 or Thunderbolt cable | Both computers need a USB4 or Thunderbolt port that supports computer-to-computer networking, and the cable must be rated for USB4 or Thunderbolt. |
+
+**An ordinary USB-C cable is often not enough.** A charging cable, or a USB-C port without USB4 or Thunderbolt, cannot connect two computers this way. No software can change that. WireLink shows whether it can see a usable connection, but it cannot tell you why a cable is not working. If you are not sure about your ports, use Ethernet.
+
+## What it does
+
+- **Pairing in one step.** Start pairing on one computer. Both screens show a 6-digit code. If the codes match, confirm, and the computers remember each other.
+- **Send files and folders.** Drag them in or pick them. A folder is shown as one transfer with overall progress and time left.
+- **Continue after a dropped cable.** Plug the cable back in and the transfer goes on from where it stopped.
+- **Keep your queue.** Unfinished transfers are still there after you restart the app.
+- **Keep file dates.** Copied files keep their modified date.
+- **Check every file.** WireLink compares a checksum of each file after copying it.
+- **Browse the other computer.** Look through the folder that the other computer shares, and copy files from it or into it.
+- **Move to a new PC.** Pick personal folders such as Documents and Pictures and copy them to the new computer. This copies files. It does not move installed programs, Windows settings or passwords.
+- **Send text.** Pass a link or a note to the other computer.
+- **History and devices.** See what was transferred, and remove a paired computer at any time.
+
+## Getting started
+
+1. Install WireLink on both computers.
+2. Connect them with a suitable cable.
+3. Open WireLink on both. Each should show the other within a few seconds.
+4. Start pairing on one computer, compare the 6-digit code on both screens, and confirm.
+5. Drop files or a folder onto the window.
+
+| System | Installer |
+| --- | --- |
+| Windows 11 | `.exe` (recommended) or `.msi` |
+| macOS, Apple Silicon | `.dmg` ending in `aarch64` |
+| macOS, Intel | `.dmg` ending in `x64` |
+| Linux | `.AppImage`, `.deb` or `.rpm` |
+
+The Windows `.exe` installer asks for permission once, to install the app and allow it through Windows Firewall. The `.msi` does not add the firewall rules. macOS asks whether WireLink may use the local network. Choose Allow, or the computers cannot find each other.
+
+You use WireLink from your normal user account.
+
+## Security and privacy
+
+- Transfers are encrypted with TLS 1.3, and only computers you have paired can exchange files.
+- Compare the code on both screens when you pair. That comparison is what confirms you are connected to the right computer.
+- A paired computer can open the folder you chose to share. Share a folder made for this purpose, not your whole home folder.
+- There are no accounts, analytics or advertising. Files go directly from one computer to the other. See [Privacy](docs/PRIVACY.md).
+- The app contacts the internet only to ask GitHub for new versions: shortly after it starts, every 6 hours, and when you check in Settings. Transfers work without an internet connection.
+
+WireLink has not had an independent security audit.
+
+## If the computers do not find each other
+
+1. Check that WireLink is open on both computers.
+2. Unplug the cable, wait a few seconds and plug it in again. A direct Ethernet connection can take up to a minute to get an address.
+3. Try another cable or port. With USB-C, check that both ports support USB4 or Thunderbolt.
+4. Check that a firewall or VPN on either computer is not blocking WireLink. It uses TCP port 54321 and UDP port 54322.
+5. Open the Computers page. "Cables on this computer" lists the connections WireLink found and why it used or skipped each one.
+
+## Known limits
+
+- Speed depends on the ports, the cable, both disks and the size of the files. Many small files take longer than one large file of the same total size.
+- One computer connects directly to another. WireLink is not a sync service and does not work over the internet.
+
+## Licence
+
+WireLink is free for noncommercial use under the [PolyForm Noncommercial License 1.0.0](LICENSE.md). You may use it, read and change the code, and share it, for example at home, for study or hobby projects, and in schools, charities, public research and government.
+
+**Commercial use needs a separate licence.** To ask for one, [open an issue](https://github.com/nah1121/wirelink/issues) before you use it.
+
+Because commercial use is limited, WireLink is source-available and not "open source" in the strict sense.
+
+The licences of the open source components in WireLink are listed in `THIRD_PARTY_NOTICES.txt`, which is created for each build.
+
+## For developers
+
+WireLink uses Tauri 2, Rust, React and TypeScript.
+
+You need Node.js 22 or newer, the stable Rust toolchain and the [Tauri system requirements](https://v2.tauri.app/start/prerequisites/).
+
 ```bash
-npm install
-npx tauri dev
+npm ci
+npx tauri dev                          # run the app
+npx tsc --noEmit                       # type check
+cd src-tauri && cargo test --lib       # unit tests
 ```
 
-### Release Build
 ```bash
-npm run build
-npx tauri build
+npx tauri build                                            # build installers for this system
+node tools/third_party_notices.mjs public/THIRD_PARTY_NOTICES.txt # run before a build to include the licence list
 ```
 
-### Running Elevated (Current Dev Mode) vs. Unelevated (Commercial Mode)
-- **Windows 11**: Run your terminal/binary **As Administrator** for auto-MTU and firewall rules (or run `src-tauri/scripts/setup-windows-firewall.ps1` once from an elevated PowerShell).
-- **Linux**: Run with `sudo -E` for auto `modprobe thunderbolt-net`, sysfs authorization, and MTU tuning (or run `src-tauri/scripts/setup-linux-thunderbolt.sh`).
-- **macOS**: Grant **Local Network** permission on first launch (`System Settings → Privacy & Security → Local Network`). `src-tauri/Info.plist` already declares `NSLocalNetworkUsageDescription`.
-
-## Quick Testing Matrix (No RJ45 Needed Yet)
-1. **Windows 11 ↔ Linux** (USB4/TB4 cable): Plug in a rated 40 Gbps+ Type-C cable. On Linux, run `sudo modprobe thunderbolt-net` if not built-in. Start WireLink on both machines—look for `USB4 / Thunderbolt` in the Cable Status Bar.
-2. **Windows 11 ↔ macOS** (USB4/TB4 cable): Plug in the Type-C cable. Both sides enumerate `USB4NET` / `Thunderbolt Bridge`. Enable Elevated Mode to match MTU `9000` on both sides for symmetric ~13–15 Gbps speeds.
-3. **RJ45 / USB-A or USB-C Ethernet Adapters (Future)**: Plug straight into both machines—no router or crossover cable needed (Auto-MDI-X). WireLink automatically detects the adapter and binds via `169.254.x.x`.
-
-## Important Hardware Reality Check
-If you test with a plain **USB-C charging cable** or if one laptop lacks **USB4 / Thunderbolt**, no software or driver can establish a direct link over USB-C alone (consumer laptop ports only expose `xHCI` host silicon). WireLink's Diagnostics panel will clearly flag that and recommend a rated USB4/TB cable or a USB-to-RJ45 adapter.
-
-## Switching to Unelevated Commercial Distribution
-1. Set `elevated_mode` default to `false` in `src-tauri/src/config.rs`.
-2. Handle Windows Firewall rules inside your installer (NSIS/WiX) instead of at runtime.
-3. Sign your binaries:
-   - **Windows**: Microsoft Store (MSIX, $0) or Certum OV (~$99/yr) / EV (~$299/yr+, orgs only).
-   - **macOS**: Apple Developer Program ($99/yr) with Developer ID + Notarization.
-   - **Linux**: AppImage / Flatpak / `.deb` ($0).
+To release, set the same version in `package.json`, `src-tauri/Cargo.toml` and `src-tauri/tauri.conf.json`, commit, and push a tag such as `v1.2.3`. The release stays a draft until every platform is built and checked. See [docs/SIGNING.md](docs/SIGNING.md) for signing and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the design.

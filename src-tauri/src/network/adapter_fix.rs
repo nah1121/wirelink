@@ -6,103 +6,48 @@
 //! administrator prompt; nothing happens unless the user approves it.
 
 use crate::error::{Result, WireLinkError};
-use crate::network::interface::scan_cable_interfaces;
+use crate::privilege::require_cable_adapter;
 
-/// Adapter names come back from the OS scan, but they are checked again here because the
-/// value crosses the IPC boundary and ends up in a command line.
-fn is_safe_adapter_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 64
-        && name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '.' | '_' | '-' | '(' | ')' | '*' | '#'))
-}
-
+/// Waits for the user to answer the administrator prompt, so call it from a blocking thread.
 pub fn set_adapter_automatic(interface_name: &str) -> Result<String> {
-    if !is_safe_adapter_name(interface_name) {
-        return Err(WireLinkError::Security("Unsupported adapter name".into()));
-    }
-    // Only a direct-cable adapter we currently see may be changed, never a router-facing one.
-    let known = scan_cable_interfaces()
-        .into_iter()
-        .any(|i| i.name == interface_name && !i.has_default_gateway);
-    if !known {
-        return Err(WireLinkError::Protocol(
-            "That adapter is not an active direct-cable adapter.".into(),
-        ));
-    }
+    require_cable_adapter(interface_name)?;
 
     #[cfg(target_os = "windows")]
     {
-        use base64::Engine;
-        use crate::network::interface::quiet_command;
+        use crate::network::win_addrs::is_ipv4_automatic;
+        use crate::privilege::elevated::run_netsh;
 
-        // netsh runs inside an elevated cmd.exe whose output is redirected to a temp file, so the
-        // real message can be shown (a bare exit code cannot tell "already automatic" from a failure).
-        let out_file = std::env::temp_dir().join(format!("wirelink_netsh_{}.txt", std::process::id()));
-        let _ = std::fs::remove_file(&out_file);
-        let out_path = out_file.to_string_lossy().replace('\'', "''");
-        let script = format!(
-            "$ErrorActionPreference='Stop'; \
-             $p = Start-Process -FilePath 'cmd.exe' -Verb RunAs -Wait -WindowStyle Hidden -PassThru \
-             -ArgumentList '/c netsh interface ipv4 set address name=\"{interface_name}\" source=dhcp > \"{out_path}\" 2>&1'; \
-             exit $p.ExitCode"
-        );
-        let utf16: Vec<u8> = script.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
-        let encoded = base64::engine::general_purpose::STANDARD.encode(utf16);
-
-        let out = quiet_command("powershell")
-            .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", &encoded])
-            .output()?;
-        let netsh_text = std::fs::read_to_string(&out_file).unwrap_or_default();
-        let _ = std::fs::remove_file(&out_file);
-        let netsh_line = netsh_text
-            .lines()
-            .map(|l| l.trim())
-            .find(|l| !l.is_empty())
-            .unwrap_or("")
-            .to_string();
-
-        if out.status.success() {
+        // Checked first: no prompt for nothing, and netsh reports this case as a failure.
+        if is_ipv4_automatic(interface_name) == Some(true) {
+            return Ok(format!(
+                "'{interface_name}' is already set to automatic. Unplug the cable and plug it back in on both computers."
+            ));
+        }
+        let code = run_netsh(&format!(
+            "interface ipv4 set address name=\"{interface_name}\" source=dhcp"
+        ))?;
+        // The adapter's own state decides, not only the exit code.
+        if code == 0 || is_ipv4_automatic(interface_name) == Some(true) {
             Ok(format!(
-                "'{interface_name}' is set to automatic IP. It can take up to 30 seconds to get an address."
-            ))
-        } else if netsh_line.to_lowercase().contains("already enabled") {
-            Ok(format!(
-                "'{interface_name}' is already on automatic IP. Unplug and re-plug the cable on both PCs to get fresh addresses."
-            ))
-        } else if netsh_line.is_empty() {
-            Err(WireLinkError::Protocol(
-                "Windows did not apply the change. The administrator prompt was probably declined.".into(),
+                "'{interface_name}' is set to automatic. It can take up to 30 seconds to connect."
             ))
         } else {
-            Err(WireLinkError::Protocol(format!("Windows reported: {netsh_line}")))
+            Err(WireLinkError::Protocol(format!(
+                "Windows could not change '{interface_name}'. Open Settings > Network & internet > Ethernet and set IP assignment to Automatic (DHCP)."
+            )))
         }
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
     {
         Err(WireLinkError::Protocol(format!(
-            "Automatic repair is only available on Windows. Set '{interface_name}' to automatic (DHCP / link-local) in your network settings."
+            "Open System Settings > Network, choose the adapter ({interface_name}), and under Details > TCP/IP set Configure IPv4 to Using DHCP."
         )))
     }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::is_safe_adapter_name;
-
-    #[test]
-    fn accepts_real_adapter_names() {
-        for n in ["Ethernet", "Ethernet 5", "Local Area Connection* 10", "enp3s0", "USB4(TM) P2P Network Adapter"] {
-            assert!(is_safe_adapter_name(n), "{n}");
-        }
-    }
-
-    #[test]
-    fn rejects_injection_attempts() {
-        for n in ["", "Ethernet\"; calc", "a'b", "x;y", "a&b", "a|b", "$env:x", "`x", "a\nb", "%PATH%"] {
-            assert!(!is_safe_adapter_name(n), "{n:?}");
-        }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        Err(WireLinkError::Protocol(format!(
+            "Open your network settings, choose the adapter ({interface_name}), and set IPv4 to Automatic or Link-Local Only."
+        )))
     }
 }
 

@@ -28,16 +28,20 @@ jobs:
           - name: macOS
             platform: macos-latest
     steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
-          node-version: 20
+          persist-credentials: false
+
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: 22
           cache: npm
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch, 2026-12-22
+        with:
+          toolchain: stable
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: src-tauri
 
@@ -60,11 +64,15 @@ jobs:
         working-directory: src-tauri
         run: cargo test --lib
 
+      # Vite copies public/ into the app, so the notices ship inside every build.
+      - name: Write third-party notices
+        run: node tools/third_party_notices.mjs public/THIRD_PARTY_NOTICES.txt
+
       - name: Build installers
         run: npx tauri build
 
       - name: Upload installers
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
           name: wirelink-${{ matrix.name }}
           if-no-files-found: error
@@ -75,3 +83,45 @@ jobs:
             src-tauri/target/release/bundle/appimage/*.AppImage
             src-tauri/target/release/bundle/rpm/*.rpm
             src-tauri/target/release/bundle/dmg/*.dmg
+
+  dependencies:
+    name: Dependency licences and advisories
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch, 2026-12-22
+        with:
+          toolchain: stable
+
+      - name: Install frontend dependencies
+        run: npm ci --ignore-scripts
+
+      # Fails on GPL, LGPL, AGPL or a package without a licence.
+      - name: Check dependency licences
+        run: node tools/third_party_notices.mjs --check
+
+      # Reports known vulnerabilities in the job summary without failing the build.
+      - name: Install cargo-audit
+        continue-on-error: true
+        uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
+        with:
+          tool: cargo-audit
+
+      - name: Known vulnerabilities (report only)
+        continue-on-error: true
+        working-directory: src-tauri
+        run: |
+          set -o pipefail
+          { echo '### cargo audit'; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          status=0
+          cargo audit --color never 2>&1 | tee -a "$GITHUB_STEP_SUMMARY" || status=$?
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
