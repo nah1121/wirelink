@@ -4,6 +4,7 @@ import { onFileDrop } from "./api";
 import { Loader, LogoMark } from "./components/Logo";
 import { Button, Toasts } from "./components/ui";
 import { IncomingDialog } from "./dialogs/IncomingDialog";
+import { OutboxDialog } from "./dialogs/OutboxDialog";
 import { PairingDialog } from "./dialogs/PairingDialog";
 import { ComputersPage } from "./pages/ComputersPage";
 import { FilesPage } from "./pages/FilesPage";
@@ -90,6 +91,7 @@ function Shell() {
           <DropOverlay />
         </div>
       )}
+      <OutboxDialog />
       <PairingDialog />
       <IncomingDialog />
       <Toasts />
@@ -98,23 +100,22 @@ function Shell() {
 }
 
 function DropOverlay() {
-  const { target, send, fail } = useApp();
+  const { target, send } = useApp();
   const [over, setOver] = useState(false);
   useEffect(
     () =>
       onFileDrop((e) => {
         setOver(e.type === "over");
         if (e.type !== "drop" || e.paths.length === 0) return;
-        if (target && !target.online) fail(`${target.name} is offline. Connect it, then drop the files again.`);
-        else void send(e.paths);
+        void send(e.paths);
       }),
-    [target, send, fail],
+    [send],
   );
   if (!over) return null;
   return (
-    <div className={`drop-overlay ${target?.online ? "" : "off"}`}>
+    <div className={`drop-overlay ${target ? "" : "off"}`}>
       <LogoMark size={96} />
-      <strong>{target ? (target.online ? `Drop to send to ${target.name}` : `${target.name} is offline`) : "Pair a computer first"}</strong>
+      <strong>{target ? `Drop to send to ${target.name}${target.online ? "" : " when it is connected"}` : "Pair a computer first"}</strong>
     </div>
   );
 }

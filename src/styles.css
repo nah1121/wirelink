@@ -133,6 +133,12 @@ input[type="checkbox"] { width: 16px; height: 16px; accent-color: var(--accent);
 
 /* ---- the two computers and the cable ---- */
 .linkbar { display: grid; gap: 12px; }
+.welcome .mode { justify-content: center; }
+.mode { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; color: var(--muted); }
+.mode-switch { display: flex; padding: 3px; gap: 2px; border: 1px solid var(--border); border-radius: 12px; }
+.mode-switch button { display: flex; align-items: center; gap: 8px; height: 34px; padding: 0 16px; border-radius: 9px; color: var(--muted); font-weight: 600; }
+.mode-switch button:hover { color: var(--text); }
+.mode-switch button[aria-pressed="true"] { background: var(--accent-dim); color: var(--accent); }
 .link { display: grid; grid-template-columns: minmax(0, 1fr) minmax(170px, 1.1fr) minmax(0, 1fr); align-items: center; }
 .pc { display: flex; align-items: center; gap: 12px; min-height: 68px; padding: 10px 16px; border-radius: 16px; border: 2px solid; min-width: 0; }
 .pc > div { display: grid; min-width: 0; }
@@ -166,6 +172,8 @@ input[type="checkbox"] { width: 16px; height: 16px; accent-color: var(--accent);
 .dropzone { padding: 26px; border: 1.5px dashed var(--border); border-radius: 16px; background: var(--surface); }
 .dropzone h2 { font-size: 20px; font-weight: 650; letter-spacing: -0.01em; }
 .drop-actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 8px; }
+.choices { display: grid; gap: 8px; }
+.choices .btn { justify-content: flex-start; }
 .dropzone .btn { min-height: 38px; }
 .cards { display: grid; gap: 10px; }
 .card { padding: 14px 16px; border: 1px solid var(--border); border-radius: 12px; background: var(--surface); display: grid; gap: 10px; min-width: 0; }

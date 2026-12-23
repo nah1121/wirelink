@@ -1,3 +1,5 @@
+import type { CableKind } from "./types";
+
 const UNITS = ["B", "KB", "MB", "GB", "TB"];
 
 export function bytes(n: number): string {
@@ -42,7 +44,13 @@ export const cableName = {
   direct_ethernet: "Ethernet cable",
   usb_ethernet_adapter: "USB network adapter",
   unknown_wired: "Cable",
+  home_network: "Network cable to the router",
+  wifi: "Wi-Fi",
 } as const;
+
+/** What a cable carries at best, after network overhead. Wi-Fi never reaches its link speed, so that is named as such. */
+export const linkLimit = (kind: CableKind, mbps: number | null) =>
+  !mbps ? "" : kind === "wifi" ? `${linkSpeed(mbps)} link` : `up to ${bytes((mbps * 1e6 * 0.94) / 8)}/s`;
 
 export function linkSpeed(mbps: number | null): string {
   if (!mbps) return "";

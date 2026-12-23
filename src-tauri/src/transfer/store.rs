@@ -490,9 +490,11 @@ impl Store {
         Self { history, dir, ..Self::default() }
     }
 
-    /// Bring back unfinished transfers from the last session, paused.
-    pub fn restore(&self) {
-        let Some(dir) = &self.dir else { return };
+    /// Bring back unfinished transfers from the last session, paused. Returns the ones that this
+    /// computer drives and nobody had paused, so they can carry on.
+    pub fn restore(&self) -> Vec<String> {
+        let Some(dir) = &self.dir else { return Vec::new() };
+        let mut go_on = Vec::new();
         let mut found: Vec<Batch> = std::fs::read_dir(dir)
             .into_iter()
             .flatten()
@@ -509,14 +511,24 @@ impl Store {
             }
             b.reindex();
             if b.state != BatchState::Paused {
-                b.note = Some("WireLink was closed. Resume to continue where it stopped.".into());
+                if b.local {
+                    go_on.push(b.id.clone());
+                }
                 b.stopped_by_peer = false;
+                if !b.local {
+                    // The computer that drives it goes on by itself, so be ready for that.
+                    b.state = BatchState::WaitingForPeer;
+                    b.note = None;
+                    continue;
+                }
+                b.note = Some("WireLink was closed. Resume to continue where it stopped.".into());
             }
             b.state = BatchState::Paused;
             b.rt.stop.store(true, Ordering::Relaxed);
         }
         lock(&self.inner).batches.extend(found);
         self.touch();
+        go_on
     }
 
     fn touch(&self) {
@@ -565,13 +577,13 @@ impl Store {
         })
     }
 
-    /// Any transfer that is moving or about to.
+    /// Any transfer that is moving or about to. One that waits for its computer goes on after a restart.
     pub fn busy(&self) -> bool {
         use BatchState::*;
         lock(&self.inner)
             .batches
             .iter()
-            .any(|b| matches!(b.state, Preparing | Queued | AwaitingApproval | Active) || b.local && b.state == WaitingForPeer)
+            .any(|b| matches!(b.state, Preparing | Queued | AwaitingApproval | Active))
     }
 
     pub fn moving(&self) -> bool {
@@ -780,6 +792,10 @@ impl Store {
     /// Pause or cancel. Returns false if it is already over.
     pub fn stop(&self, id: &str, cancel: bool, by_peer: bool, note: Option<String>) -> bool {
         let ended = self.with(id, |b| {
+            if b.state == BatchState::Paused && !cancel && b.note.is_none() && b.stopped_by_peer && by_peer {
+                b.note = note; // several files stop at once, and only one of them knows the reason
+                return None;
+            }
             if b.state.is_finished() || (b.state == BatchState::Paused && !cancel) {
                 return None;
             }
@@ -806,8 +822,9 @@ impl Store {
     }
 
     /// Get a stopped or failed batch ready to run again on the same card. False while the old task
-    /// is still winding down.
-    pub fn rearm(&self, id: &str) -> bool {
+    /// is still winding down. `asked`: a person wants it, which also overrules a pause or cancel on
+    /// the other computer; carrying on after a start does not.
+    pub fn rearm(&self, id: &str, asked: bool) -> bool {
         self.with(id, |b| {
             if b.rt.active > 0 || !(b.state.is_finished() || b.state == BatchState::Paused) {
                 return false;
@@ -827,7 +844,7 @@ impl Store {
                 b.planned = false;
             }
             b.rt.next = 0;
-            b.attempt += 1;
+            b.attempt += u32::from(asked);
             b.note = None;
             b.stopped_by_peer = false;
             b.finished_epoch = 0;
@@ -1152,7 +1169,7 @@ mod tests {
         assert_eq!((v.state, v.files_done, v.files_failed, v.done_bytes), (BatchState::Partial, 2, 1, 20));
         assert!(v.can_retry);
         // Retry only does the failed file again, on the same card.
-        assert!(s.rearm(&id));
+        assert!(s.rearm(&id, true));
         assert_eq!(s.next_file(&id).unwrap().id, s.files(&id, false, 1, 1).unwrap().files[0].id);
         assert!(s.next_file(&id).is_none());
         assert_eq!(s.views().len(), 1);
@@ -1171,9 +1188,9 @@ mod tests {
         s.set_state(&id, BatchState::Active, None);
         s.finish(&id, None);
         assert_eq!(s.views()[0].state, BatchState::Paused);
-        assert!(!s.rearm(&id), "old task still running");
+        assert!(!s.rearm(&id, true), "old task still running");
         drop(run);
-        assert!(s.rearm(&id));
+        assert!(s.rearm(&id, true));
         assert!(s.begin_run(&id).is_some());
     }
 
@@ -1266,7 +1283,7 @@ mod tests {
         s.file_done(&id, &f.id, None);
         s.finish(&id, None);
         assert_eq!(s.views()[0].state, BatchState::Partial);
-        assert!(s.rearm(&id));
+        assert!(s.rearm(&id, true));
         assert_eq!(s.get(&id, |b| b.planned), Some(false));
         let found = (0..3).map(|i| FileItem::new(format!("f{i}"), format!("/s/f{i}"), 10)).collect();
         s.set_plan(&id, found, vec![]);
@@ -1305,7 +1322,7 @@ mod tests {
         let v = r.views();
         assert_eq!(v.len(), 1, "the cancelled one is gone");
         assert_eq!((v[0].state, v[0].files_done), (BatchState::Paused, 1));
-        assert!(r.rearm(&ia));
+        assert!(r.rearm(&ia, true));
         assert_eq!(r.next_file(&ia).unwrap().rel, "f1", "the interrupted file is done again");
         let _ = std::fs::remove_dir_all(dir);
     }

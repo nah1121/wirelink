@@ -3,6 +3,7 @@ use if_addrs::IfAddr;
 use serde::{Deserialize, Serialize};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -13,6 +14,42 @@ pub enum CableKind {
     DirectEthernet,
     UsbEthernetAdapter,
     UnknownWired,
+    /// Ethernet to a router or switch, shared with other computers. Wireless mode only.
+    HomeNetwork,
+    /// Wi-Fi, including a hotspot of this computer. Wireless mode only.
+    Wifi,
+}
+
+impl CableKind {
+    /// Other people's computers can be on it too.
+    pub fn is_shared(self) -> bool {
+        matches!(self, Self::HomeNetwork | Self::Wifi)
+    }
+
+    /// When a computer can be reached in two ways, the lower one is used: a cable beats Wi-Fi.
+    pub fn rank(self) -> u8 {
+        match self {
+            Self::HomeNetwork => 1,
+            Self::Wifi => 2,
+            _ => 0,
+        }
+    }
+}
+
+/// Wired mode uses only cables between two computers. Wireless mode adds the local network, and
+/// still uses such a cable when there is one.
+static WIRELESS: AtomicBool = AtomicBool::new(false);
+
+pub fn set_wireless(on: bool) {
+    if WIRELESS.swap(on, Ordering::SeqCst) != on {
+        // Waits for a scan that may still be using the old mode, then forgets it.
+        let _scanning = SCANNING.lock().unwrap_or_else(|e| e.into_inner());
+        *CURRENT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+pub fn is_wireless() -> bool {
+    WIRELESS.load(Ordering::SeqCst)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -174,6 +211,7 @@ pub fn same_subnet_v4(a: Ipv4Addr, b: Ipv4Addr, mask: Ipv4Addr) -> bool {
 #[derive(Debug, Clone)]
 struct CableLink {
     if_index: u32,
+    shared: bool,
     v4: Vec<(Ipv4Addr, Ipv4Addr)>,
     v6_link_local: Vec<Ipv6Addr>,
 }
@@ -203,12 +241,12 @@ const GATE_MAX_AGE: Duration = Duration::from_secs(3);
 /// unwanted connections cannot keep the PC busy scanning.
 const GATE_MIN_RESCAN: Duration = Duration::from_millis(250);
 
-fn snapshot(max_age: Duration) -> Arc<Snapshot> {
-    static CURRENT: Mutex<Option<Arc<Snapshot>>> = Mutex::new(None);
-    // Held during a scan so simultaneous callers share it. Readers happy with the current
-    // snapshot only touch CURRENT and never wait for a scan.
-    static SCANNING: Mutex<()> = Mutex::new(());
+static CURRENT: Mutex<Option<Arc<Snapshot>>> = Mutex::new(None);
+/// Held during a scan so simultaneous callers share it. Readers happy with the current
+/// snapshot only touch CURRENT and never wait for a scan.
+static SCANNING: Mutex<()> = Mutex::new(());
 
+fn snapshot(max_age: Duration) -> Arc<Snapshot> {
     let current = || {
         CURRENT
             .lock()
@@ -224,7 +262,7 @@ fn snapshot(max_age: Duration) -> Arc<Snapshot> {
         return s;
     }
     let taken = Instant::now();
-    let (interfaces, links) = scan_adapters(list_raw_adapters());
+    let (interfaces, links) = scan_adapters(list_raw_adapters(), is_wireless());
     let fresh = Arc::new(Snapshot { taken, interfaces, links });
     *CURRENT.lock().unwrap_or_else(|e| e.into_inner()) = Some(fresh.clone());
     fresh
@@ -303,6 +341,12 @@ pub fn is_peer_on_cable(addr: SocketAddr) -> bool {
     check_links(|links| peer_on_links(links, addr))
 }
 
+/// Whether an accepted connection arrived over a network that others can be on.
+pub fn is_connection_shared(local: SocketAddr, peer: SocketAddr) -> bool {
+    let shared: Vec<CableLink> = snapshot(GATE_MAX_AGE).links.iter().filter(|l| l.shared).cloned().collect();
+    connection_on_links(&shared, local, peer)
+}
+
 /// Cable-only gate for an accepted connection: it must have arrived at the exact address
 /// of an eligible cable adapter, from a host on that same cable. The peer address alone is
 /// not enough, because a Wi-Fi network can use the same address range as the cable.
@@ -332,6 +376,18 @@ pub fn peer_socket_addr(ip: &str, port: u16) -> std::io::Result<SocketAddr> {
 fn read_interface_mtu(name: &str) -> Option<u32> {
     let path = format!("/sys/class/net/{name}/mtu");
     std::fs::read_to_string(path).ok()?.trim().parse().ok()
+}
+
+/// 0 or -1 means the driver does not know.
+#[cfg(target_os = "linux")]
+fn read_speed(name: &str) -> Option<u32> {
+    let text = std::fs::read_to_string(format!("/sys/class/net/{name}/speed")).ok()?;
+    text.trim().parse::<i64>().ok().filter(|&s| s > 0).map(|s| s as u32)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+fn read_speed(_name: &str) -> Option<u32> {
+    None
 }
 
 /// `ifconfig` is cached so periodic scans don't start a process per adapter each time.
@@ -395,6 +451,8 @@ pub struct RawAdapter {
     pub ip_enabled: bool,
     /// IPv4 address assigned automatically (known on Windows only).
     pub ipv4_automatic: bool,
+    /// What the hardware says it runs at right now.
+    pub speed_mbps: Option<u32>,
 }
 
 /// Windows uses a direct `GetAdaptersAddresses` call because `if-addrs` dropped USB
@@ -623,6 +681,7 @@ fn list_raw_adapters() -> Vec<RawAdapter> {
             Some(p) => p,
             None => {
                 let wired = classify_interface_name(&i.name).is_some();
+                let speed_mbps = read_speed(&i.name);
                 #[cfg(target_os = "macos")]
                 let description = macos_port_name(&i.name).unwrap_or_default();
                 #[cfg(not(target_os = "macos"))]
@@ -640,6 +699,7 @@ fn list_raw_adapters() -> Vec<RawAdapter> {
                     is_hardware: None,
                     ip_enabled: true,
                     ipv4_automatic: false,
+                    speed_mbps,
                 });
                 out.len() - 1
             }
@@ -656,6 +716,44 @@ fn list_raw_adapters() -> Vec<RawAdapter> {
     out
 }
 
+/// Wi-Fi radios, and the adapter Windows creates for its mobile hotspot.
+#[cfg(target_os = "windows")]
+fn is_wifi(ad: &RawAdapter) -> bool {
+    const IEEE80211: u32 = 71;
+    ad.if_type == IEEE80211
+        && !ad.is_tunnel
+        && (ad.is_hardware != Some(false) || ad.description.to_lowercase().contains("wi-fi direct"))
+}
+
+#[cfg(not(target_os = "windows"))]
+fn is_wifi(ad: &RawAdapter) -> bool {
+    let port = ad.description.to_lowercase();
+    // Internet Sharing on a Mac. Virtual machines use such a bridge too, with other addresses.
+    let sharing = ad.name.starts_with("bridge1") && ad.v4.iter().any(|(ip, _)| ip.octets() == [192, 168, 2, 1]);
+    sharing
+        || ad.name.starts_with("wl")
+        || port.contains("wi-fi")
+        || port.contains("airport")
+        || std::path::Path::new(&format!("/sys/class/net/{}/phy80211", ad.name)).exists()
+}
+
+/// With a virtual machine host, the computer's own network port is behind a virtual switch. Only
+/// one that leads to a router is the real network.
+fn is_switched_network(ad: &RawAdapter) -> bool {
+    ad.has_gateway && ad.description.to_lowercase().starts_with("hyper-v virtual ethernet adapter")
+}
+
+/// What an adapter is used as, or `None` if it is not used in this mode at all.
+fn role(ad: &RawAdapter, wireless: bool) -> Option<CableKind> {
+    match classify_adapter(ad) {
+        Some(_) if wireless && ad.has_gateway => Some(CableKind::HomeNetwork),
+        Some(kind) => Some(kind),
+        None if wireless && is_wifi(ad) => Some(CableKind::Wifi),
+        None if wireless && is_switched_network(ad) => Some(CableKind::HomeNetwork),
+        None => None,
+    }
+}
+
 /// Enumerate all physical wired interfaces that could carry a direct PC-to-PC cable.
 /// An adapter is eligible as soon as it has an IPv6 link-local address (automatic on
 /// every wired link) or a usable IPv4 address, and it does not face a router.
@@ -666,12 +764,12 @@ pub fn scan_cable_interfaces() -> Vec<CableInterface> {
     snapshot(Duration::from_secs(1)).interfaces.clone()
 }
 
-fn scan_adapters(adapters: Vec<RawAdapter>) -> (Vec<CableInterface>, Vec<CableLink>) {
+fn scan_adapters(adapters: Vec<RawAdapter>, wireless: bool) -> (Vec<CableInterface>, Vec<CableLink>) {
     let mut results = Vec::new();
     let mut links = Vec::new();
 
     for ad in adapters {
-        let Some(kind) = classify_adapter(&ad) else {
+        let Some(kind) = role(&ad, wireless) else {
             continue;
         };
         let v4s: Vec<(Ipv4Addr, Ipv4Addr)> =
@@ -695,8 +793,10 @@ fn scan_adapters(adapters: Vec<RawAdapter>) -> (Vec<CableInterface>, Vec<CableLi
             .unwrap_or(false);
         let v4_link_local = best_v4.map(|(ip, _)| is_ipv4_link_local(&ip)).unwrap_or(false);
 
-        let eligible = !ad.has_gateway && (v4_ok || v6_ok);
-        let note = if ad.has_gateway {
+        let eligible = (kind.is_shared() || !ad.has_gateway) && (v4_ok || v6_ok);
+        let note = if kind.is_shared() {
+            if eligible { "Local network, ready" } else { "Waiting for an address" }.to_string()
+        } else if ad.has_gateway {
             "Goes to a router, not directly to another computer".to_string()
         } else if v6_ok && !v4_ok {
             "Direct cable, ready".to_string()
@@ -719,6 +819,7 @@ fn scan_adapters(adapters: Vec<RawAdapter>) -> (Vec<CableInterface>, Vec<CableLi
         if eligible {
             links.push(CableLink {
                 if_index: ad.index,
+                shared: kind.is_shared(),
                 v4: v4s.clone(),
                 v6_link_local: if v6_ok { ad.v6_link_local.clone() } else { Vec::new() },
             });
@@ -735,12 +836,7 @@ fn scan_adapters(adapters: Vec<RawAdapter>) -> (Vec<CableInterface>, Vec<CableLi
             has_default_gateway: ad.has_gateway,
             is_link_local: v4_link_local || (!v4_ok && v6_ok),
             mtu: ad.mtu,
-            speed_hint_mbps: match kind {
-                CableKind::Usb4Thunderbolt => Some(20_000),
-                CableKind::DirectEthernet => Some(1_000),
-                CableKind::UsbEthernetAdapter => Some(2_500),
-                CableKind::UnknownWired => None,
-            },
+            speed_hint_mbps: ad.speed_mbps,
             eligible_for_binding: eligible,
             note,
         });
@@ -754,6 +850,8 @@ fn scan_adapters(adapters: Vec<RawAdapter>) -> (Vec<CableInterface>, Vec<CableLi
                 (CableKind::Usb4Thunderbolt, false) => 1,
                 (CableKind::DirectEthernet, true) => 2,
                 (CableKind::UsbEthernetAdapter, true) => 3,
+                (CableKind::HomeNetwork, _) => 5,
+                (CableKind::Wifi, _) => 6,
                 _ => 4,
             },
         )
@@ -970,11 +1068,13 @@ mod tests {
         vec![
             CableLink {
                 if_index: 21,
+                shared: false,
                 v4: vec![(Ipv4Addr::new(169, 254, 20, 30), slash16)],
                 v6_link_local: vec!["fe80::a1b2:c3d4:e5f6:1".parse().unwrap()],
             },
             CableLink {
                 if_index: 30,
+                shared: false,
                 v4: vec![(Ipv4Addr::new(192, 168, 50, 1), Ipv4Addr::new(255, 255, 255, 0))],
                 v6_link_local: vec![],
             },
@@ -1041,6 +1141,7 @@ mod tests {
             is_hardware: Some(true),
             ip_enabled: true,
             ipv4_automatic: true,
+            speed_mbps: Some(1000),
         }
     }
 
@@ -1055,7 +1156,7 @@ mod tests {
         let waiting = raw("Ethernet 6", "Realtek USB GbE Family Controller");
         let mut bound_to_switch = raw("Ethernet 7", "Realtek USB GbE Family Controller");
         bound_to_switch.ip_enabled = false;
-        let (ifaces, links) = scan_adapters(vec![routed, waiting, ready, bound_to_switch]);
+        let (ifaces, links) = scan_adapters(vec![routed, waiting, ready, bound_to_switch], false);
         assert_eq!(ifaces.len(), 3);
         assert_eq!(ifaces[0].name, "Ethernet 5");
         assert_eq!(ifaces[0].description, "USB2.0 Ethernet Adapter");
@@ -1063,5 +1164,54 @@ mod tests {
         assert!(ifaces[1..].iter().all(|i| !i.eligible_for_binding));
         assert!(ifaces.iter().any(|i| i.name == "Ethernet 6" && i.ip.is_empty()));
         assert_eq!(links.len(), 1);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn wireless_mode_adds_the_local_network_and_nothing_else() {
+        let net = |name: &str, desc: &str, if_type, hw, gw, ip: [u8; 4]| RawAdapter {
+            if_type,
+            is_hardware: Some(hw),
+            has_gateway: gw,
+            index: ip[2] as u32,
+            v4: vec![(ip.into(), Ipv4Addr::new(255, 255, 255, 0))],
+            ..raw(name, desc)
+        };
+        let all = || {
+            vec![
+                net("WiFi", "Intel(R) Wi-Fi 6E AX211 160MHz", 71, true, true, [192, 168, 1, 20]),
+                net("LAN", "Realtek PCIe GbE Family Controller", 6, true, true, [192, 168, 2, 20]),
+                net("Ethernet 5", "USB2.0 Ethernet Adapter", 6, true, false, [192, 168, 3, 20]),
+                net("Local Area Connection* 2", "Microsoft Wi-Fi Direct Virtual Adapter #2", 71, false, false, [192, 168, 137, 1]),
+                net("vEthernet (External)", "Hyper-V Virtual Ethernet Adapter", 6, false, true, [192, 168, 4, 20]),
+                net("vEthernet (Default Switch)", "Hyper-V Virtual Ethernet Adapter #2", 6, false, false, [172, 20, 5, 1]),
+                net("VPN", "TAP-Windows Adapter V9", 6, true, true, [10, 8, 6, 2]),
+                net("wg0", "WireGuard Tunnel", 53, true, true, [10, 9, 7, 2]),
+            ]
+        };
+        let used = |wireless| {
+            let (i, links) = scan_adapters(all(), wireless);
+            let mut v: Vec<_> = i.into_iter().filter(|i| i.eligible_for_binding).map(|i| (i.name, i.kind)).collect();
+            assert_eq!(v.len(), links.len());
+            v.sort_by_key(|x| x.0.clone());
+            v
+        };
+        assert_eq!(used(false), [("Ethernet 5".to_string(), CableKind::UsbEthernetAdapter)]);
+        assert_eq!(
+            used(true),
+            [
+                ("Ethernet 5".to_string(), CableKind::UsbEthernetAdapter),
+                ("LAN".to_string(), CableKind::HomeNetwork),
+                ("Local Area Connection* 2".to_string(), CableKind::Wifi),
+                ("WiFi".to_string(), CableKind::Wifi),
+                ("vEthernet (External)".to_string(), CableKind::HomeNetwork),
+            ]
+        );
+        // The connection check follows the same rule.
+        let (_, links) = scan_adapters(all(), true);
+        let ok = |l: &str, p: &str| connection_on_links(&links, l.parse().unwrap(), p.parse().unwrap());
+        assert!(ok("192.168.1.20:54321", "192.168.1.30:5000"));
+        assert!(!ok("192.168.1.20:54321", "8.8.8.8:5000"), "never from the internet");
+        assert!(!ok("10.8.6.2:54321", "10.8.6.9:5000"), "never over a VPN");
     }
 }

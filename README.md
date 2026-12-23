@@ -1,12 +1,19 @@
 # WireLink
 
-WireLink copies files between two computers over a cable. Plug the computers together, pair them once, and send files or whole folders in either direction. It does not need Wi-Fi, a router, an account or a cloud service.
+WireLink copies files straight from one computer to another, over a cable or over your own network. Pair the computers once, then send files or whole folders in either direction. It does not need an account, a cloud service or the internet.
+
+- **Wired** uses only a cable between the two computers. Nothing goes over Wi-Fi.
+- **Wireless** uses your Wi-Fi or home network. If you also plug in a cable, a running folder transfer moves over to it, and back to Wi-Fi when you unplug it.
 
 It runs on Windows 11, macOS and Linux, in any combination.
 
 ## What you need
 
-Two computers with WireLink installed, and one of these connections:
+Two computers with WireLink installed.
+
+**For Wireless**, both on the same Wi-Fi or router, and both set to Wireless. Without a router, turn on the mobile hotspot on one computer and connect the other one to it. Guest networks often keep computers apart.
+
+**For Wired**, one of these connections:
 
 | Connection | What to check |
 | --- | --- |
@@ -20,8 +27,13 @@ Two computers with WireLink installed, and one of these connections:
 
 - **Pairing in one step.** Start pairing on one computer. Both screens show a 6-digit code. If the codes match, confirm, and the computers remember each other.
 - **Send files and folders.** Drag them in or pick them. A folder is shown as one transfer with overall progress and time left.
+- **Send from the right-click menu.** On Windows, right-click files or folders and choose "Send with WireLink". On Windows 11 it is under "Show more options". The tray icon can send too.
+- **Send before the other computer is there.** Choose the files now, and they go by themselves when it is connected.
+- **As fast as the cable or the disk.** Big files use several encrypted connections at once.
+- **Your own computers need no questions.** Mark a computer as yours when you pair it, and its files arrive without asking.
 - **Continue after a dropped cable.** Plug the cable back in and the transfer goes on from where it stopped.
-- **Keep your queue.** Unfinished transfers are still there after you restart the app.
+- **Continue after other trouble.** A full disk or an unplugged drive pauses the transfer. Fix it, press Resume, and nothing is copied twice.
+- **Keep your queue.** Transfers you started go on by themselves after you restart the app. Paused ones stay paused.
 - **Keep file dates.** Copied files keep their modified date.
 - **Check every file.** WireLink compares a checksum of each file after copying it.
 - **Browse the other computer.** Look through the folder that the other computer shares, and copy files from it or into it.
@@ -51,6 +63,7 @@ You use WireLink from your normal user account.
 ## Security and privacy
 
 - Transfers are encrypted with TLS 1.3, and only computers you have paired can exchange files.
+- On a shared network, others can see the name of your computer and ask to pair. On public Wi-Fi, turn off "Let new computers find this one" in Settings, or use Wired.
 - Compare the code on both screens when you pair. That comparison is what confirms you are connected to the right computer.
 - A paired computer can open the folder you chose to share. Share a folder made for this purpose, not your whole home folder.
 - There are no accounts, analytics or advertising. Files go directly from one computer to the other. See [Privacy](docs/PRIVACY.md).
@@ -63,13 +76,15 @@ WireLink has not had an independent security audit.
 1. Check that WireLink is open on both computers.
 2. Unplug the cable, wait a few seconds and plug it in again. A direct Ethernet connection can take up to a minute to get an address.
 3. Try another cable or port. With USB-C, check that both ports support USB4 or Thunderbolt.
+   In Wireless mode, check that both are on the same network, or enter the address of the other computer on the Computers page.
 4. Check that a firewall or VPN on either computer is not blocking WireLink. It uses TCP port 54321 and UDP port 54322.
 5. Open the Computers page. "Cables on this computer" lists the connections WireLink found and why it used or skipped each one.
 
 ## Known limits
 
-- Speed depends on the ports, the cable, both disks and the size of the files. Many small files take longer than one large file of the same total size.
-- One computer connects directly to another. WireLink is not a sync service and does not work over the internet.
+- The slowest part sets the speed. A 1 Gb/s network port or adapter carries at most about 118 MB/s, a 2.5 Gb/s one about 294 MB/s, however fast the disks are. Many small files take longer than one large file of the same total size.
+- One computer connects directly to another. WireLink is not a sync service and does not work over the internet. There is no phone app.
+- Wi-Fi usually reaches about half of its link speed, and half of that again when both computers are on Wi-Fi. For the best speed, connect one of them to the router by cable, or use Wired.
 
 ## Licence
 

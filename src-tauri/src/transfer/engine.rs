@@ -1,9 +1,9 @@
 //! The part of WireLink that does the work, without any user interface, so two of them can be
 //! tested against each other. It owns the transfer list and drives sends and downloads.
 
-use crate::config::{clean_name, lock, AppConfig, DuplicatePolicy, KnownDevice};
+use crate::config::{clean_name, lock, AppConfig, DuplicatePolicy, KnownDevice, LinkMode};
 use crate::error::{Result, WireLinkError};
-use crate::network::discovery::{now_epoch, PeerInfo};
+use crate::network::discovery::{now_epoch, PeerInfo, Reachability};
 use crate::protocol::client::{Conn, PushRequest, Pushed, Target};
 use crate::protocol::frames::{ControlAction, ControlTarget, RemoteEntry, MAX_TEXT_BYTES};
 use crate::protocol::pairing::{Pairing, PairingView};
@@ -24,6 +24,7 @@ use std::time::Duration;
 
 /// Files sent side by side; opening and closing small files is slower than sending them.
 const WORKERS: usize = 4;
+const WORKERS_SHARED: usize = 8;
 /// Files at least this big go one at a time, so a disk does not jump between them.
 const BIG_FILE: u64 = 16 * 1024 * 1024;
 /// Batches moving at the same time; more wait for their turn.
@@ -63,6 +64,8 @@ pub struct Engine {
     pub store: Store,
     pub approvals: Approvals,
     pub locks: PathLocks,
+    pub hints: Arc<Mutex<crate::network::discovery::Hints>>,
+    pub lanes: crate::transfer::lanes::Hub,
     pub history: History,
     pub pairing: Pairing,
     pub texts: Mutex<Vec<ReceivedText>>,
@@ -125,6 +128,8 @@ impl Engine {
             store,
             approvals: Approvals::default(),
             locks: PathLocks::default(),
+            hints: Default::default(),
+            lanes: Default::default(),
             history,
             pairing: Pairing::default(),
             texts: Mutex::new(Vec::new()),
@@ -227,13 +232,44 @@ impl Engine {
                 port: p.port,
                 fingerprint: pin,
                 proto: p.proto,
+                shared: p.cable_kind.is_shared(),
+                proven: p.reachability == Reachability::Reachable,
             }),
             _ => Err(WireLinkError::PeerNotFound(name)),
         }
     }
 
+    /// A paired computer, connected or not: id, certificate and name.
+    fn paired(&self, device_id: &str) -> Result<(String, String, String)> {
+        let c = lock(&self.cfg);
+        let name = Some(c.device(device_id).name).filter(|n| !n.is_empty()).unwrap_or_else(|| "the other computer".into());
+        match c.trusted_peers.get(device_id) {
+            Some(fp) => Ok((device_id.into(), fp.clone(), name)),
+            None => Err(WireLinkError::UntrustedPeer(name)),
+        }
+    }
+
     async fn connect(&self, device_id: &str) -> Result<Conn> {
-        Conn::open(&self.identity, &self.target(device_id)?).await
+        self.open(&self.target(device_id)?).await
+    }
+
+    async fn open(&self, t: &Target) -> Result<Conn> {
+        let r = Conn::open(&self.identity, t).await;
+        if matches!(r, Err(WireLinkError::WrongComputer)) {
+            log::warn!("Another computer answered at {} in place of {}", t.ip, t.name);
+            lock(&self.hints).impostors.insert((t.device_id.clone(), t.ip.clone()), now_epoch());
+            // Makes room for the real one, which may be heard at another address.
+            let mut peers = lock(&self.peers);
+            if peers.get(&t.device_id).is_some_and(|p| p.ip == t.ip) {
+                peers.remove(&t.device_id);
+            }
+        }
+        r
+    }
+
+    /// In wired mode nothing may go over a shared network, also not what was already running.
+    pub fn barred(&self, shared: bool) -> bool {
+        shared && lock(&self.cfg).mode == LinkMode::Wired
     }
 
     /// Learn name and system of paired computers over the authenticated connection.
@@ -242,7 +278,8 @@ impl Engine {
         for p in live {
             let known = lock(&self.cfg).device(&p.device_id);
             let stale = now_epoch().saturating_sub(known.last_seen_epoch) > 600;
-            if !stale && known.name == clean_name(&p.device_name) && !known.os.is_empty() {
+            let named = known.name == clean_name(&p.device_name) || p.device_name == crate::network::discovery::NO_NAME && !known.name.is_empty();
+            if !stale && named && !known.os.is_empty() {
                 continue;
             }
             let Ok(mut c) = self.connect(&p.device_id).await else { continue };
@@ -283,7 +320,7 @@ impl Engine {
         }
         let t = self.target(device_id)?;
         let name = t.name.clone();
-        let mut c = Conn::open(&self.identity, &t).await?;
+        let mut c = self.open(&t).await?;
         c.send_text(text).await.map_err(|e| match e {
             WireLinkError::Declined(_) => WireLinkError::Declined(format!("{name} did not accept the text.")),
             other => other,
@@ -309,8 +346,8 @@ impl Engine {
         if roots.is_empty() {
             return Err(WireLinkError::Protocol("Choose at least one file or folder.".into()));
         }
-        let t = self.target(device_id)?;
-        let b = Batch::new(direction, (t.device_id, t.fingerprint, t.name), label, roots, dest);
+        // It need not be connected: the transfer waits and starts by itself.
+        let b = Batch::new(direction, self.paired(device_id)?, label, roots, dest);
         if self.store.is_duplicate(&b) {
             return Err(WireLinkError::Protocol(format!("{} is already in the list. Resume or cancel it first.", b.label)));
         }
@@ -425,7 +462,7 @@ impl Engine {
         let Some(handle) = handle else { return Ok(()) };
         let target = if direction == TransferDirection::Send { ControlTarget::Receiver } else { ControlTarget::Sender };
         let action = if cancel { ControlAction::Cancel } else { ControlAction::Pause };
-        let tell = async { Conn::open(&self.identity, &t).await?.control(&handle, target, action).await };
+        let tell = async { self.open(&t).await?.control(&handle, target, action).await };
         // Best effort: an unreachable computer finds out when it reconnects.
         let _ = tokio::time::timeout(Duration::from_secs(3), tell).await;
         Ok(())
@@ -439,7 +476,7 @@ impl Engine {
             .get(id, |b| (b.local, b.peer_id.clone(), b.wire_id.clone(), b.state))
             .ok_or_else(gone)?;
         if local {
-            return self.restart(id).await;
+            return self.restart(id, true).await;
         }
         let t = self.target(&peer)?;
         if t.proto < 1 {
@@ -450,7 +487,7 @@ impl Engine {
                 f
             });
             if let Some(job) = first.flatten() {
-                let mut c = Conn::open(&self.identity, &t).await?;
+                let mut c = self.open(&t).await?;
                 match c.control(&job, ControlTarget::Sender, ControlAction::Resume).await {
                     Err(e) if e.is_link() => return Err(e),
                     Err(e) => log::info!("The other computer did not resume that file: {e}"),
@@ -460,15 +497,24 @@ impl Engine {
             self.store.unpause_old(id);
             return Ok(());
         }
-        Conn::open(&self.identity, &t).await?.control(&wire, ControlTarget::Sender, ControlAction::Resume).await?;
+        self.open(&t).await?.control(&wire, ControlTarget::Sender, ControlAction::Resume).await?;
         log::info!("Asked the other computer to resume (was {view:?})");
         Ok(())
     }
 
-    async fn restart(self: &Arc<Self>, id: &str) -> Result<()> {
+    /// Carry on with what was running when WireLink was closed.
+    pub async fn continue_after_start(self: &Arc<Self>, ids: Vec<String>) {
+        for id in ids {
+            if let Err(e) = self.restart(&id, false).await {
+                log::warn!("Could not continue a transfer: {e}");
+            }
+        }
+    }
+
+    async fn restart(self: &Arc<Self>, id: &str, asked: bool) -> Result<()> {
         // The old task may still be closing its connection; give it a moment.
         for _ in 0..50 {
-            if self.store.rearm(id) {
+            if self.store.rearm(id, asked) {
                 self.start(id);
                 return Ok(());
             }
@@ -495,7 +541,7 @@ impl Engine {
         if allowed != Some(true) {
             return Err(WireLinkError::Protocol("This transfer was cancelled there. Start it again from that computer.".into()));
         }
-        self.restart(id).await
+        self.restart(id, true).await
     }
 
     /// A batch that another computer drives has ended.
@@ -519,6 +565,10 @@ impl Engine {
         loop {
             let end = self.pass(&run, &peer, direction).await;
             if run.stopped() {
+                if let End::Paused(note) = end {
+                    // Another file stopped the batch first, without knowing why.
+                    self.store.stop(id, false, true, Some(note));
+                }
                 self.store.requeue_active(id);
                 if direction == TransferDirection::Receive && self.store.get(id, |b| b.state == BatchState::Cancelled) == Some(true) {
                     self.drop_partials(id);
@@ -543,6 +593,7 @@ impl Engine {
                 End::Paused(note) => {
                     self.store.requeue_active(id);
                     self.store.stop(id, false, true, Some(note));
+                    self.tell_paused(id, &peer).await;
                     return;
                 }
                 End::Lost(why) => {
@@ -558,6 +609,15 @@ impl Engine {
         }
     }
 
+    /// This computer paused by itself; without this the other one would wait for a lost connection.
+    async fn tell_paused(&self, id: &str, peer: &str) {
+        let Ok(t) = self.target(peer) else { return };
+        let Some((wire, dir)) = self.store.get(id, |b| (b.wire_id.clone(), b.direction)).filter(|_| t.proto >= 1) else { return };
+        let to = if dir == TransferDirection::Send { ControlTarget::Receiver } else { ControlTarget::Sender };
+        let tell = async { self.open(&t).await?.control(&wire, to, ControlAction::Pause).await };
+        let _ = tokio::time::timeout(Duration::from_secs(3), tell).await;
+    }
+
     /// Let the other side know nothing more is coming, so its card can close too.
     async fn tell_done(&self, id: &str, peer: &str) {
         let Ok(t) = self.target(peer) else { return };
@@ -566,7 +626,7 @@ impl Engine {
         }
         let open = |b: &Batch| b.files.iter().filter(|f| !matches!(f.state, FileState::Done | FileState::Skipped)).count() as u32;
         let Some((wire, missing)) = self.store.get(id, |b| (b.wire_id.clone(), open(b))) else { return };
-        let tell = async { Conn::open(&self.identity, &t).await?.batch_done(&wire, missing).await };
+        let tell = async { self.open(&t).await?.batch_done(&wire, missing).await };
         let _ = tokio::time::timeout(Duration::from_secs(5), tell).await;
     }
 
@@ -593,7 +653,9 @@ impl Engine {
             Err(e) => return self.explain(e),
         };
         let open = self.store.get(&id, |b| b.files.iter().filter(|f| f.state == FileState::Queued).count()).unwrap_or(0);
-        let workers = if t.proto >= 1 { WORKERS.min(open) } else { 1.min(open) };
+        // Waiting for answers takes longer over the air, so more files wait at the same time.
+        let most = if t.shared { WORKERS_SHARED } else { WORKERS };
+        let workers = if t.proto >= 1 { most.min(open) } else { 1.min(open) };
         let big = Arc::new(tokio::sync::Mutex::new(()));
         let halt = Arc::new(AtomicBool::new(false));
         let mut set = tokio::task::JoinSet::new();
@@ -625,6 +687,7 @@ impl Engine {
             e if e.is_link() => End::Lost(e.to_string()),
             WireLinkError::StoppedByPeer { cancel: true } => End::Final(BatchState::Cancelled, "Cancelled on the other computer.".into()),
             WireLinkError::StoppedByPeer { cancel: false } => End::Paused("Paused on the other computer.".into()),
+            WireLinkError::OnHold(why) => End::Paused(why),
             WireLinkError::Declined(m) => End::Final(BatchState::Declined, m),
             e => End::Final(BatchState::Failed, e.friendly()),
         }
@@ -633,19 +696,33 @@ impl Engine {
     /// One worker: takes files off the list until it is empty, over one connection.
     async fn work(&self, run: &Arc<Run>, t: &Target, dir: TransferDirection, big: &tokio::sync::Mutex<()>, halt: &Arc<AtomicBool>) -> End {
         let id = run.id.as_str();
-        let stop = || run.stopped() || halt.load(Ordering::Relaxed);
         let mut conn: Option<Conn> = None;
+        let mut t = t.clone();
+        let ended = || run.stopped() || halt.load(Ordering::Relaxed);
+        let no_cable = || End::Lost("Set to Wired. Waiting for a cable.".into());
         loop {
-            if stop() {
+            if ended() {
                 return End::Stopped;
             }
             let Some(mut file) = self.store.next_file(id) else { return End::AllDone };
             let _turn = if file.size >= BIG_FILE { Some(big.lock().await) } else { None };
+            // A cable was plugged in, or the address changed: this file goes the new way. Looked up
+            // here because waiting for a turn can take long.
+            if let Ok(now) = self.target(&t.device_id) {
+                if now.proven && (&now.ip, now.port) != (&t.ip, t.port) {
+                    (conn, t) = (None, now);
+                }
+            }
+            let shared = t.shared;
+            if self.barred(shared) {
+                return no_cable();
+            }
+            let stop = || ended() || self.barred(shared);
             let (mut fresh_try, mut changes) = (false, 0);
             let result = loop {
                 let mut c = match conn.take() {
                     Some(c) => c,
-                    None => match Conn::open(&self.identity, t).await {
+                    None => match self.open(&t).await {
                         Ok(c) => c,
                         Err(e) => return self.explain(e),
                     },
@@ -676,6 +753,7 @@ impl Engine {
                 }
             };
             match result {
+                Err(_) if self.barred(shared) && !run.stopped() => return no_cable(),
                 Ok(Pushed::Done) => {}
                 Ok(Pushed::Skipped) => self.store.edit_file(id, &file.id, |f| f.state = FileState::Skipped),
                 Ok(Pushed::NoAnswer) => return End::Paused(format!("Nobody answered on {}. Resume to ask again.", t.name)),
@@ -687,7 +765,7 @@ impl Engine {
                         hopeless = f.tries >= MAX_TRIES;
                     });
                     // Only blame the file if the other computer can still be reached.
-                    if hopeless && Conn::open(&self.identity, t).await.is_ok() {
+                    if hopeless && self.open(&t).await.is_ok() {
                         self.store.file_failed(id, &file.id, e.to_string());
                         continue;
                     }
@@ -703,10 +781,26 @@ impl Engine {
                         e => self.explain(e),
                     }
                 }
+                Err(WireLinkError::OnHold(why)) => return End::Paused(why),
+                Err(e) if e.is_disk_full() && dir == TransferDirection::Receive => {
+                    return End::Paused("The disk is full. Free some space, then resume.".into());
+                }
+                Err(_) if self.drive_is_gone(id, &file, dir) => {
+                    return End::Paused("The drive with these files is not connected. Connect it, then resume.".into());
+                }
                 // A problem with this one file: note it and carry on with the rest.
                 Err(e) => self.store.file_failed(id, &file.id, e.friendly()),
             }
         }
+    }
+
+    /// Not just one file missing, but everything around it.
+    fn drive_is_gone(&self, id: &str, file: &FileItem, dir: TransferDirection) -> bool {
+        if dir == TransferDirection::Receive {
+            return !Path::new(&lock(&self.cfg).download_dir).is_dir();
+        }
+        let root = self.store.get(id, |b| b.roots.iter().map(|r| PathBuf::from(&r.path)).find(|r| Path::new(&file.source).starts_with(r)));
+        root.flatten().is_some_and(|r| !r.parent().unwrap_or(&r).exists())
     }
 
     async fn push_one(&self, c: &mut Conn, id: &str, file: &FileItem, stop: &impl Fn() -> bool) -> Result<Pushed> {
@@ -755,7 +849,7 @@ impl Engine {
             let c = lock(&self.cfg);
             (PathBuf::from(&c.download_dir), c.duplicate_policy, c.device(&peer_id).mark_downloads)
         };
-        std::fs::create_dir_all(&root).map_err(|_| WireLinkError::Protocol("Your download folder is not available.".into()))?;
+        std::fs::create_dir_all(&root).map_err(|_| WireLinkError::OnHold("Your download folder is not available. Connect its drive, then resume.".into()))?;
         let final_path = resolve_safe_path(&root, &file.rel)?;
         if file.is_dir {
             std::fs::create_dir_all(&final_path)?;
@@ -786,9 +880,9 @@ impl Engine {
             // The next try uses the partial file that belongs to the new size and date.
             return Err(WireLinkError::Changed);
         }
-        check_free_space(&root, s.total - s.start).map_err(|_| {
-            WireLinkError::Protocol(format!("Not enough free space here: {} needed.", human_bytes(s.total - s.start)))
-        })?;
+        if let Some(need) = lacks_space(&root, s.total - s.start) {
+            return Err(WireLinkError::OnHold(format!("Not enough free space: {need}. Free some space, then resume.")));
+        }
         let mut last = s.start;
         let progress = |n: u64, moved: bool| {
             self.store.progress(id, &file.id, n, if moved { n - last } else { 0 });

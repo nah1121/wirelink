@@ -3,8 +3,10 @@
 use crate::error::{Result, WireLinkError};
 use crate::network::interface::peer_socket_addr;
 use crate::protocol::frames::*;
+use crate::protocol::Wire;
 use crate::security::tls::DeviceIdentity;
 use crate::transfer::files::{still_the_same, FileMeta};
+use crate::transfer::lanes::{self, Job, Span, LANES_FROM};
 use crate::transfer::pipeline::{guarded, hash_prefix_async, recv_file, send_file};
 use rustls::pki_types::ServerName;
 use std::path::Path;
@@ -15,6 +17,8 @@ use tokio_rustls::client::TlsStream;
 use tokio_rustls::TlsConnector;
 
 const CONNECT_LIMIT: Duration = Duration::from_secs(8);
+/// Extra connections are a bonus, so nobody waits long for them.
+const LANE_LIMIT: Duration = Duration::from_secs(3);
 const REPLY_LIMIT: Duration = Duration::from_secs(30);
 /// Long enough for the other side's question plus other questions in front of it.
 const ANSWER_LIMIT: Duration = Duration::from_secs(10 * 60);
@@ -30,24 +34,52 @@ pub struct Target {
     pub port: u16,
     pub fingerprint: String,
     pub proto: u32,
+    /// Reached over Wi-Fi or a router.
+    pub shared: bool,
+    /// A test connection got through.
+    pub proven: bool,
 }
 
-pub async fn open_tls(ip: &str, port: u16, name: &str, cfg: Arc<rustls::ClientConfig>) -> Result<TlsStream<TcpStream>> {
+pub async fn open_tls(ip: &str, port: u16, name: &str, cfg: Arc<rustls::ClientConfig>) -> Result<TlsStream<Wire>> {
     let addr = peer_socket_addr(ip, port).map_err(|_| WireLinkError::PeerNotFound(name.into()))?;
     let tcp = tokio::time::timeout(CONNECT_LIMIT, TcpStream::connect(addr))
         .await
         .map_err(|_| WireLinkError::Link(format!("{name} did not answer.")))?
         .map_err(WireLinkError::net)?;
-    crate::protocol::tune_socket(&tcp);
     let host = ServerName::try_from("wirelink.local").map_err(|e| WireLinkError::Tls(e.to_string()))?;
-    tokio::time::timeout(CONNECT_LIMIT, TlsConnector::from(cfg).connect(host, tcp))
+    tokio::time::timeout(CONNECT_LIMIT, TlsConnector::from(cfg).connect(host, crate::protocol::wire(tcp)))
         .await
         .map_err(|_| WireLinkError::Link(format!("{name} did not answer.")))?
         .map_err(WireLinkError::net)
 }
 
+#[derive(Clone)]
+struct Route {
+    ip: String,
+    port: u16,
+    name: String,
+    cfg: Arc<rustls::ClientConfig>,
+}
+
+impl Route {
+    async fn open(&self) -> Result<TlsStream<Wire>> {
+        open_tls(&self.ip, self.port, &self.name, self.cfg.clone()).await
+    }
+
+    async fn lane(self, token: String, number: u8) -> Result<(u8, TlsStream<Wire>)> {
+        let mut tls = self.open().await?;
+        write_json_frame(&mut tls, &RequestFrame::Lane { token, number }).await?;
+        match read_json_frame(&mut tls, MAX_RESPONSE).await? {
+            ResponseFrame::Ok { .. } => Ok((number, tls)),
+            other => Err(unexpected(other)),
+        }
+    }
+}
+
 pub struct Conn {
-    tls: TlsStream<TcpStream>,
+    tls: TlsStream<Wire>,
+    /// To open more connections to the same computer.
+    route: Route,
     pub proto: u32,
     /// Requests already served; a reused connection may have been closed by the other side.
     pub used: u32,
@@ -74,13 +106,28 @@ pub struct PullStart {
     pub total: u64,
     pub start: u64,
     pub meta: FileMeta,
+    lane_token: Option<String>,
+}
+
+/// Each extra connection works by itself; dropping the set closes them all.
+fn run_lanes(open: Vec<TlsStream<Wire>>, jobs: Vec<Job>) -> tokio::task::JoinSet<()> {
+    let mut set = tokio::task::JoinSet::new();
+    for (mut tls, job) in open.into_iter().zip(jobs) {
+        set.spawn(async move {
+            if let Err(e) = job.run(&mut tls).await {
+                log::info!("Extra connection ended: {e}");
+            }
+        });
+    }
+    set
 }
 
 fn unexpected(r: ResponseFrame) -> WireLinkError {
     match r {
         ResponseFrame::Error { message } => WireLinkError::Protocol(message),
         ResponseFrame::Declined => WireLinkError::Declined("Declined on the other computer.".into()),
-        ResponseFrame::Stopped { cancel } => WireLinkError::StoppedByPeer { cancel },
+        ResponseFrame::Stopped { cancel: false, note: Some(why) } => WireLinkError::OnHold(why),
+        ResponseFrame::Stopped { cancel, .. } => WireLinkError::StoppedByPeer { cancel },
         _ => WireLinkError::Protocol("The other computer sent an unexpected answer.".into()),
     }
 }
@@ -88,7 +135,26 @@ fn unexpected(r: ResponseFrame) -> WireLinkError {
 impl Conn {
     pub async fn open(me: &DeviceIdentity, t: &Target) -> Result<Self> {
         let cfg = DeviceIdentity::build_client_config_with(me, &t.fingerprint)?;
-        Ok(Self { tls: open_tls(&t.ip, t.port, &t.name, cfg).await?, proto: t.proto, used: 0 })
+        let route = Route { ip: t.ip.clone(), port: t.port, name: t.name.clone(), cfg };
+        Ok(Self { tls: route.open().await?, route, proto: t.proto, used: 0 })
+    }
+
+    /// Open extra connections if the other side offered them. Fewer than hoped for is fine.
+    async fn open_lanes(&mut self, token: Option<String>, stop: &impl Fn() -> bool) -> Result<Vec<TlsStream<Wire>>> {
+        let Some(token) = token else { return Ok(Vec::new()) };
+        let mut opening = tokio::task::JoinSet::new();
+        for number in 0..lanes::EXTRA as u8 {
+            opening.spawn(tokio::time::timeout(LANE_LIMIT, self.route.clone().lane(token.clone(), number)));
+        }
+        let (mut numbers, mut open) = (Vec::new(), Vec::new());
+        while let Some(r) = guarded(async { Ok(opening.join_next().await) }, stop, CONNECT_LIMIT).await? {
+            if let Ok(Ok(Ok((number, tls)))) = r {
+                numbers.push(number);
+                open.push(tls);
+            }
+        }
+        write_json_frame(&mut self.tls, &RequestFrame::LanesOpen { numbers }).await?;
+        Ok(open)
     }
 
     async fn reply(&mut self, limit: Duration, stop: &impl Fn() -> bool) -> Result<ResponseFrame> {
@@ -171,10 +237,11 @@ impl Conn {
             modified_ms: r.meta.modified_ms,
             unix_mode: r.meta.unix_mode,
             proto: crate::protocol::PROTO_VERSION,
+            lanes: r.size >= LANES_FROM,
         };
         write_json_frame(&mut self.tls, &req).await?;
-        let offset = match self.answer(stop, asking).await? {
-            ResponseFrame::PushReady { resume_offset } => resume_offset,
+        let (offset, token) = match self.answer(stop, asking).await? {
+            ResponseFrame::PushReady { resume_offset, lane_token } => (resume_offset, lane_token),
             ResponseFrame::AlreadyHere => return Ok(Pushed::Done),
             ResponseFrame::Skipped => return Ok(Pushed::Skipped),
             ResponseFrame::NoAnswer => return Ok(Pushed::NoAnswer),
@@ -186,6 +253,9 @@ impl Conn {
         // The question may have been open for minutes.
         still_the_same(r.path, r.size, r.meta.modified_ms)?;
         progress(offset, false);
+        let extra = self.open_lanes(token, stop).await?;
+        let (out, jobs) = lanes::sending(extra.len(), Span { start: offset, total: r.size });
+        let _lanes = run_lanes(extra, jobs);
         let hasher = hash_prefix_async(r.path.to_path_buf(), offset, stop).await?;
 
         // Listen while sending, so a full disk or a pause over there stops the stream at once.
@@ -193,7 +263,7 @@ impl Conn {
         let early = read_json_frame::<_, ResponseFrame>(&mut rd, MAX_RESPONSE);
         tokio::pin!(early);
         let sent = async {
-            let hex = send_file(&mut wr, r.path, offset, r.size, hasher, |n| progress(n, true), stop).await?;
+            let hex = send_file(&mut wr, out, r.path, offset, r.size, hasher, |n| progress(n, true), stop).await?;
             still_the_same(r.path, r.size, r.meta.modified_ms)?;
             write_json_frame(&mut wr, &RequestFrame::PushDone { blake3_hex: hex }).await
         };
@@ -223,11 +293,12 @@ impl Conn {
             offset,
             batch: Some(batch),
             transfer_id: Some(file_id.into()),
+            lanes: true,
         };
         write_json_frame(&mut self.tls, &req).await?;
         match self.reply(REPLY_LIMIT, stop).await? {
-            ResponseFrame::PullReady { total_bytes, start_offset, modified_ms, unix_mode, .. } if start_offset <= total_bytes => {
-                Ok(PullStart { total: total_bytes, start: start_offset, meta: FileMeta { modified_ms, unix_mode } })
+            ResponseFrame::PullReady { total_bytes, start_offset, modified_ms, unix_mode, lane_token, .. } if start_offset <= total_bytes => {
+                Ok(PullStart { total: total_bytes, start: start_offset, meta: FileMeta { modified_ms, unix_mode }, lane_token })
             }
             other => Err(unexpected(other)),
         }
@@ -236,8 +307,11 @@ impl Conn {
     /// Receive the file announced by `pull_start` into `part` and check its digest.
     pub async fn pull_data(&mut self, part: &Path, s: &PullStart, mut progress: impl FnMut(u64, bool), stop: &impl Fn() -> bool) -> Result<()> {
         progress(s.start, false);
+        let extra = self.open_lanes(s.lane_token.clone(), stop).await?;
+        let (inn, jobs) = lanes::receiving(extra.len(), Span { start: s.start, total: s.total });
+        let _lanes = run_lanes(extra, jobs);
         let hasher = hash_prefix_async(part.to_path_buf(), s.start, stop).await?;
-        let actual = recv_file(&mut self.tls, part, s.start, s.total, hasher, |n| progress(n, true), stop).await?;
+        let actual = recv_file(&mut self.tls, inn, part, s.start, s.total, hasher, |n| progress(n, true), stop).await?;
         match self.reply(REPLY_LIMIT, stop).await? {
             ResponseFrame::Ok { blake3_hex: Some(h), .. } if h.eq_ignore_ascii_case(&actual) => Ok(()),
             ResponseFrame::Ok { .. } => {

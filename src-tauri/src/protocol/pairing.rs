@@ -17,7 +17,6 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio_rustls::client::TlsStream;
 
@@ -242,7 +241,7 @@ async fn outgoing(e: &Arc<Engine>, peer: &PeerInfo, view: &mut PairingView, mut 
 }
 
 /// Everything up to the code, on the side that starts.
-async fn exchange(e: &Arc<Engine>, peer: &PeerInfo) -> Result<(TlsStream<TcpStream>, Other, String)> {
+async fn exchange(e: &Arc<Engine>, peer: &PeerInfo) -> Result<(TlsStream<crate::protocol::Wire>, Other, String)> {
     let me = e.identity.fingerprint_sha256.clone();
     let fp = peer.fingerprint_sha256.to_lowercase();
     let cfg = e.identity.build_pairing_client_config(&fp)?;

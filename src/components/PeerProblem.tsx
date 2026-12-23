@@ -6,13 +6,13 @@ import { Button } from "./ui";
 
 /** This computer uses a fixed address while the other one is on automatic: they cannot meet. */
 function adapterToFix(p: Peer, d: Diagnostics | null): string | null {
-  if (d?.os !== "windows" || !/^169\.254\./.test(p.ip)) return null;
+  if (p.cable_kind === "wifi" || p.cable_kind === "home_network" || d?.os !== "windows" || !/^169\.254\./.test(p.ip)) return null;
   const a = d.active_interfaces.find((i) => i.name === p.interface_name);
   const manual = a && a.eligible_for_binding && !a.has_default_gateway && !a.is_link_local && a.ip && !a.ip.includes(":");
   return manual ? a.name : null;
 }
 
-/** Explains why a computer that is visible on the cable cannot be used. */
+/** Explains why a computer that is visible cannot be used. */
 export function PeerProblem({ peer }: { peer: Peer }) {
   const { diag, say, fail } = useApp();
   const [busy, setBusy] = useState(false);
@@ -23,12 +23,14 @@ export function PeerProblem({ peer }: { peer: Peer }) {
     title = `${n} is there, but WireLink is not answering on it`;
     steps = [`Close WireLink on ${n} and open it again.`];
   } else if (peer.reachability === "timed_out" || peer.reachability === "unreachable") {
-    title = `${n} is on the cable, but something blocks the connection`;
+    title = `${n} is there, but something blocks the connection`;
     steps = [
       peer.os === "windows"
         ? `On ${n}, run the WireLink setup program again. It opens the Windows firewall for WireLink.`
         : `On ${n}, allow WireLink in the firewall (TCP ${peer.port} and UDP 54322).`,
-      "Unplug the cable, plug it back in and wait 30 seconds.",
+      peer.cable_kind === "wifi" || peer.cable_kind === "home_network"
+        ? "Turn off any VPN on both computers. On a guest network, switch to the normal one."
+        : "Unplug the cable, plug it back in and wait 30 seconds.",
     ];
   } else {
     return null;

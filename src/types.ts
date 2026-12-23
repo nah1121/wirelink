@@ -1,7 +1,8 @@
 /* Mirrors what the Rust side sends. Times are Unix seconds. */
 
 export type Reachability = "unknown" | "reachable" | "refused" | "timed_out" | "unreachable";
-export type CableKind = "usb4_thunderbolt" | "direct_ethernet" | "usb_ethernet_adapter" | "unknown_wired";
+export type CableKind = "usb4_thunderbolt" | "direct_ethernet" | "usb_ethernet_adapter" | "unknown_wired" | "home_network" | "wifi";
+export type LinkMode = "wired" | "wireless";
 export type DuplicatePolicy = "rename" | "replace" | "skip";
 
 export interface Peer {
@@ -40,6 +41,8 @@ export interface Settings {
   close_to_tray: boolean;
   notifications: boolean;
   onboarded: boolean;
+  mode: LinkMode;
+  discoverable: boolean;
 }
 
 export type BatchState =
@@ -142,7 +145,7 @@ export interface Adapter {
 export interface Diagnostics {
   has_cable_link: boolean;
   active_interfaces: Adapter[];
-  status: "ready" | "waiting_for_ip" | "no_cable_detected" | "router_only" | "listener_failed";
+  status: "ready" | "waiting_for_ip" | "no_cable_detected" | "no_network" | "router_only" | "listener_failed";
   headline: string;
   recommendations: string[];
   os: string;

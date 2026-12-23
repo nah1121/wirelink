@@ -14,6 +14,13 @@ Chosen from a comparison with LocalSend's feature set (checked 2026-12-20).
 - Tray icon and notifications for incoming files
 - Start with Windows: a setting, **default off**
 
+**Taken from Blip (2026-12-23)**
+- Right-click "Send with WireLink", sending from the tray
+- Send to a computer that is not connected yet
+- Pause instead of fail on a full disk or unplugged drive
+- "This is my own computer" when pairing
+- Several connections for big files
+
 **Receiving**
 - Accept / decline prompt
 - Auto-accept toggle for trusted PCs
@@ -30,7 +37,7 @@ Chosen from a comparison with LocalSend's feature set (checked 2026-12-20).
 - Code signing (Windows SmartScreen, macOS notarization)
 
 ## Not selected
-- Explorer "Send to" menu, translations, link/browser mode, QR codes
+- Translations, link/browser mode, QR codes
   (link and QR modes need a network, which this app deliberately does not use)
 
 ## Status

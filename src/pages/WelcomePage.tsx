@@ -2,6 +2,7 @@ import { Check } from "lucide-react";
 import type { ReactNode } from "react";
 import { api } from "../api";
 import { LogoMark } from "../components/Logo";
+import { ModeSwitch } from "../components/ModeSwitch";
 import { PeerProblem } from "../components/PeerProblem";
 import { Button } from "../components/ui";
 import { useApp } from "../state";
@@ -11,6 +12,7 @@ export function WelcomePage() {
   const { diag, peers, targets, setSettings, fail, pair, version, settings } = useApp();
   const paired = targets.filter((t) => t.online);
   const strangers = peers.filter((p) => !p.trusted);
+  const wireless = settings.mode === "wireless";
   const broken = diag?.status === "listener_failed";
   const cable = !broken && (diag?.status === "ready" || peers.length > 0);
   const seen = peers.length > 0;
@@ -20,15 +22,16 @@ export function WelcomePage() {
     <main className="welcome">
       <LogoMark size={72} />
       <h1>Connect your two computers</h1>
-      <p>WireLink copies files over one cable. No internet, no account, nothing leaves the cable.</p>
+      <p>WireLink copies files straight from one computer to the other. No internet, no account.</p>
+      <ModeSwitch />
       <ol>
-        <Step n={1} done={cable} title="Plug a cable into both computers">
-          <p>A network cable works, with a USB network adapter if there is no port. So does a USB4 or Thunderbolt cable. USB charging cables do not.</p>
+        <Step n={1} done={cable} title={wireless ? "Connect both to the same network" : "Plug a cable into both computers"}>
+          <p>{wireless ? "The same Wi-Fi or router. Without one, turn on the mobile hotspot on one computer and connect the other to it." : "A network cable works, with a USB network adapter if there is no port. So does a USB4 or Thunderbolt cable. USB charging cables do not."}</p>
           {!cable && diag && <p className="tone warn" role="status">{diag.headline}</p>}
-          {!cable && diag && diag.status !== "no_cable_detected" && <ul>{diag.recommendations.map((r) => <li key={r}>{r}</li>)}</ul>}
+          {!cable && diag && !["no_cable_detected", "no_network"].includes(diag.status) && <ul>{diag.recommendations.map((r) => <li key={r}>{r}</li>)}</ul>}
         </Step>
         <Step n={2} done={seen} title="Open WireLink on the other computer">
-          <p>Install version {version} there too. The computers find each other by themselves.</p>
+          <p>Install version {version} there too{wireless && " and set it to Wireless"}. The computers find each other by themselves.</p>
           {cable && !seen && <p role="status">Looking for the other computer. This can take up to 30 seconds.</p>}
         </Step>
         <Step n={3} done={paired.length > 0} title="Pair them">

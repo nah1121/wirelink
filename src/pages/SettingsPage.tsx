@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { api, on, pickFolder, pickReportPath } from "../api";
+import { ModeSwitch } from "../components/ModeSwitch";
 import { Button, Dialog, Row, Toggle } from "../components/ui";
 import { bytes, files } from "../format";
 import { useApp } from "../state";
@@ -30,7 +31,7 @@ export function SettingsPage() {
         <h2>This computer</h2>
         <div className="group">
           <form className="row" onSubmit={(e) => { e.preventDefault(); void save({ device_name: name }).then(() => say("Name saved.")); }}>
-            <label className="row-text" htmlFor="pcname"><span>Name</span><small>Shown on computers connected by cable</small></label>
+            <label className="row-text" htmlFor="pcname"><span>Name</span><small>Shown on the other computers</small></label>
             <div className="row-actions">
               <input id="pcname" type="text" maxLength={64} value={name} onChange={(e) => setName(e.target.value)} />
               <button type="submit" className="btn" disabled={!name.trim() || name.trim() === s.device_name}>Save</button>
@@ -46,6 +47,21 @@ export function SettingsPage() {
           </Row>
           {s.shared_warning && <div className="notice warn">{s.shared_warning}</div>}
         </div>
+      </section>
+
+      <section>
+        <h2>Connection</h2>
+        <ModeSwitch />
+        {s.mode === "wireless" && (
+          <div className="group">
+            <Toggle
+              label="Let new computers find this one"
+              hint="Off hides the name of this computer from others on the network and refuses pairing there. Paired computers still find it. Turn this off on public Wi-Fi."
+              on={s.discoverable}
+              onChange={(v) => save({ discoverable: v })}
+            />
+          </div>
+        )}
       </section>
 
       <section>
