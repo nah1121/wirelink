@@ -1,3 +1,4 @@
+pub mod awake;
 pub mod commands;
 pub mod config;
 pub mod desktop;
@@ -8,246 +9,278 @@ pub mod protocol;
 pub mod security;
 pub mod transfer;
 
-use crate::config::AppConfig;
+use crate::config::{lock, AppConfig};
 use crate::network::diagnostics::build_diagnostics;
-use crate::network::discovery::{run_discovery_loop, DiscoveryBeacon, PeerInfo};
-use crate::protocol::server::{run_server, ServerContext};
-use crate::transfer::approvals::{ApprovalEvent, Approvals};
-use crate::transfer::history::History;
-use crate::security::pairing;
+use crate::network::discovery::{run_discovery_loop, DiscoveryBeacon};
+use crate::network::interface::is_connection_on_cable;
 use crate::security::tls::DeviceIdentity;
-use crate::transfer::manager::{TransferJob, TransferManager};
-use std::collections::HashMap;
+use crate::transfer::approvals::ApprovalEvent;
+use crate::transfer::engine::{AppEvent, Engine};
+use crate::transfer::history::History;
+use crate::transfer::store::Store;
+use std::collections::VecDeque;
+use std::io::Write;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tauri::{Emitter, Manager};
-use tokio::time::{interval, Duration};
 
-pub struct AppState {
-    pub config: Arc<Mutex<AppConfig>>,
-    pub peers: Arc<Mutex<HashMap<String, PeerInfo>>>,
-    pub transfers: TransferManager,
-    pub identity: DeviceIdentity,
-    pub approvals: Approvals,
-    pub history: History,
-    /// What each send job was, so a failed one can be retried.
-    pub send_tasks: Arc<Mutex<HashMap<String, commands::SendTask>>>,
+/// Things that went wrong while starting, for the interface to show.
+pub struct StartNotes(pub Mutex<Vec<String>>);
+
+/// The last log lines, for "Save support report".
+#[derive(Clone, Default)]
+pub struct RecentLog(pub Arc<Mutex<VecDeque<String>>>);
+
+impl Write for RecentLog {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let _ = std::io::stderr().write_all(buf);
+        let mut g = lock(&self.0);
+        g.push_back(String::from_utf8_lossy(buf).trim_end().to_string());
+        while g.len() > 500 {
+            g.pop_front();
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn fatal(message: &str) -> ! {
+    log::error!("{message}");
+    rfd::MessageDialog::new()
+        .set_level(rfd::MessageLevel::Error)
+        .set_title("WireLink cannot start")
+        .set_description(message)
+        .show();
+    std::process::exit(1);
+}
+
+fn on_event(app: &tauri::AppHandle, ev: AppEvent) {
+    match ev {
+        AppEvent::Approval(ApprovalEvent::Open(req)) => {
+            let what = if req.kind == "text" { "a text" } else { req.label.as_str() };
+            desktop::notify(app, "WireLink needs your answer", &format!("{} wants to send you {what}", req.peer_name));
+            desktop::ask_for_attention(app);
+            let _ = app.emit("incoming-request", req);
+        }
+        AppEvent::Approval(ApprovalEvent::Closed(id)) => {
+            let _ = app.emit("incoming-closed", id);
+        }
+        AppEvent::Pairing(v) => {
+            if v.incoming && v.stage == "compare" {
+                desktop::notify(app, "Pairing request", &format!("{} wants to connect to this computer", v.peer_name));
+                desktop::ask_for_attention(app);
+            }
+            let _ = app.emit("pairing", v);
+        }
+        AppEvent::Text(t) => {
+            desktop::notify(app, "Text received", &format!("From {}", t.peer_name));
+            let _ = app.emit("text-received", t);
+        }
+        AppEvent::Devices => {
+            let e = app.state::<Arc<Engine>>();
+            let _ = app.emit("devices", commands::devices(&e));
+            let _ = app.emit("peers", commands::peers(&e));
+        }
+    }
+}
+
+fn start_background(app: &tauri::AppHandle, e: &Arc<Engine>) {
+    let (h, eng) = (app.clone(), e.clone());
+    let beacon = Arc::new({
+        let e = e.clone();
+        move || {
+            let c = lock(&e.cfg);
+            DiscoveryBeacon {
+                device_id: c.device_id.clone(),
+                device_name: c.device_name.clone(),
+                os: std::env::consts::OS.to_string(),
+                port: c.listen_port,
+                fingerprint_sha256: e.identity.fingerprint_sha256.clone(),
+                proto: protocol::PROTO_VERSION,
+            }
+        }
+    });
+    let pin = Arc::new({
+        let e = e.clone();
+        move |id: &str| lock(&e.cfg).trusted_peers.get(id).cloned()
+    });
+    tauri::async_runtime::spawn(async move {
+        run_discovery_loop(beacon, eng.peers.clone(), pin, move |list| {
+            let _ = h.emit("peers", list);
+        })
+        .await;
+    });
+
+    let (h, eng) = (app.clone(), e.clone());
+    tauri::async_runtime::spawn(async move {
+        network::reachability::run_probe_loop(eng.peers.clone(), move |list| {
+            let _ = h.emit("peers", list);
+        })
+        .await;
+    });
+
+    tauri::async_runtime::spawn(protocol::server::run_server(e.clone()));
+
+    let eng = e.clone();
+    tauri::async_runtime::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            eng.refresh_devices().await;
+        }
+    });
+
+    // Scanning adapters blocks, so it has its own thread; the interface hears about changes only.
+    let (h, eng) = (app.clone(), e.clone());
+    std::thread::spawn(move || {
+        let mut last = String::new();
+        loop {
+            let error = lock(&eng.listener_error).clone();
+            let report = build_diagnostics(error);
+            let text = serde_json::to_string(&report).unwrap_or_default();
+            if text != last {
+                last = text;
+                let _ = h.emit("diagnostics", report);
+            }
+            std::thread::sleep(Duration::from_secs(3));
+        }
+    });
+
+    let (h, eng) = (app.clone(), e.clone());
+    std::thread::spawn(move || {
+        let (mut last, mut awake, mut watcher) = (Instant::now(), awake::KeepAwake::default(), desktop::Watcher::default());
+        loop {
+            std::thread::sleep(Duration::from_millis(200));
+            eng.store.tick(last.elapsed());
+            last = Instant::now();
+            if eng.store.take_dirty() {
+                let list = eng.store.views();
+                watcher.update(&h, &list);
+                let _ = h.emit("transfers", list);
+                awake.set(eng.store.moving());
+            }
+            eng.store.persist(false);
+        }
+    });
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    env_logger::init();
-    // Critical for rustls 0.23+: explicitly install the `ring` crypto provider before any TLS call.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let recent = RecentLog::default();
+    let filter = env_logger::Env::default().default_filter_or("warn,wirelink_lib=info");
+    let _ = env_logger::Builder::from_env(filter).target(env_logger::Target::Pipe(Box::new(recent.clone()))).try_init();
+    // rustls needs one crypto provider installed before the first connection.
+    let _ = security::tls::provider().install_default();
 
-    let cfg = AppConfig::load_or_create().expect("Failed to load WireLink config");
-    let identity =
-        DeviceIdentity::load_or_generate(&cfg.device_name).expect("Failed to initialize TLS identity");
-    crate::security::tls::set_local_identity(identity.clone());
-    let cfg_arc = Arc::new(Mutex::new(cfg.clone()));
-    let peers_arc = Arc::new(Mutex::new(HashMap::new()));
-    let history = History::load(cfg.history_enabled);
-    let transfers = TransferManager::with_history(history.clone());
-    let approvals = Approvals::new();
-
-    let state = AppState {
-        config: cfg_arc.clone(),
-        peers: peers_arc.clone(),
-        transfers: transfers.clone(),
-        identity: identity.clone(),
-        approvals: approvals.clone(),
-        history: history.clone(),
-        send_tasks: Arc::new(Mutex::new(HashMap::new())),
-    };
-
-    tauri::Builder::default()
+    let mut builder = tauri::Builder::default();
+    if !cfg!(debug_assertions) || std::env::var_os("WIRELINK_DEV_DIR").is_none() {
         // Must come first: a second launch just brings the running one to the front.
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            crate::desktop::show_main_window(app);
-        }))
+        builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| desktop::show_main_window(app)));
+    }
+    builder
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
-        .manage(commands::PendingUpdate::default())
         .plugin(tauri_plugin_autostart::init(
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
             Some(vec!["--minimized"]),
         ))
-        .manage(state)
+        .manage(commands::PendingUpdate::default())
+        .manage(desktop::HasTray::default())
+        .manage(recent)
         .on_window_event(|window, event| {
-            // Closing the window keeps WireLink running in the tray so files can still arrive.
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                let to_tray = window
-                    .app_handle()
-                    .state::<AppState>()
-                    .config
-                    .lock()
-                    .map(|c| c.close_to_tray)
-                    .unwrap_or(false);
-                if to_tray {
+                if desktop::on_close(window.app_handle()) {
                     api.prevent_close();
-                    let _ = window.hide();
                 }
             }
         })
-        .setup(move |app| {
-            crate::desktop::setup_tray(app.handle())?;
-            // Started by "start with Windows": stay in the tray instead of opening a window.
-            let hidden = std::env::args().any(|a| a == "--minimized");
-            if !hidden {
-                crate::desktop::show_main_window(app.handle());
-            }
-
-            let handle_disc = app.handle().clone();
-            let handle_srv = app.handle().clone();
-            let handle_diag = app.handle().clone();
-            let handle_probe = app.handle().clone();
-
-            let beacon = DiscoveryBeacon {
-                device_id: cfg.device_id.clone(),
-                device_name: cfg.device_name.clone(),
-                os: std::env::consts::OS.to_string(),
-                port: cfg.listen_port,
-                fingerprint_sha256: identity.fingerprint_sha256.clone(),
+        .setup(|app| {
+            // After the single-instance check, so two copies never write the same files.
+            let dir = AppConfig::config_dir();
+            #[cfg_attr(not(unix), allow(unused_mut))]
+            let (cfg, mut notes) = AppConfig::load(&dir);
+            let identity = match DeviceIdentity::load_or_generate(&dir) {
+                Ok(i) => i,
+                Err(e) => fatal(&format!(
+                    "The files that identify this computer cannot be used ({}).\n\nTo start over, delete device.cert.der and device.key.der in:\n{}\n\nYou will need to pair your computers again.",
+                    e.friendly(),
+                    dir.display()
+                )),
             };
+            #[cfg(unix)]
+            // SAFETY: has no arguments and cannot fail.
+            if unsafe { libc::geteuid() } == 0 {
+                notes.push("WireLink is running as root. It does not need that, and received files will belong to root. Start it as your normal user.".into());
+            }
+            let history = History::load_from(dir.join("history.json"), cfg.history_enabled);
+            let store = Store::new(Some(history.clone()), Some(dir.join("transfers")));
+            store.restore();
+            let handle = app.handle().clone();
+            let engine = Engine::new(cfg, identity, history, store, is_connection_on_cable, Box::new(move |ev| on_event(&handle, ev)));
+            app.manage(engine.clone());
+            app.manage(StartNotes(Mutex::new(notes)));
 
-            let cfg_trust = cfg_arc.clone();
-            let is_trusted_fn = Arc::new(move |id: &str, fp: &str| {
-                cfg_trust
-                    .lock()
-                    .map(|c| pairing::is_trusted(&c, id, fp))
-                    .unwrap_or(false)
-            });
-
-            let peers_bg = peers_arc.clone();
-            tauri::async_runtime::spawn(async move {
-                run_discovery_loop(beacon, peers_bg, is_trusted_fn, move |list| {
-                    let _ = handle_disc.emit("peers-updated", list);
-                })
-                .await;
-            });
-
-            let peers_probe = peers_arc.clone();
-            tauri::async_runtime::spawn(async move {
-                crate::network::reachability::run_probe_loop(peers_probe, move |list| {
-                    let _ = handle_probe.emit("peers-updated", list);
-                })
-                .await;
-            });
-
-            let cfg_srv = cfg_arc.clone();
-            let id_srv = identity.clone();
-            let tm_srv = transfers.clone();
-            let peers_srv = peers_arc.clone();
-            let approvals_srv = approvals.clone();
-            tauri::async_runtime::spawn(async move {
-                let handle_tx = handle_srv.clone();
-                let handle_text = handle_srv.clone();
-                let on_tx = Arc::new(move |jobs: Vec<TransferJob>| {
-                    let _ = handle_tx.emit("transfers-updated", jobs);
-                });
-                let cfg_notify = cfg_srv.clone();
-                let notify_enabled: Arc<dyn Fn() -> bool + Send + Sync> = {
-                    let c = cfg_notify.clone();
-                    Arc::new(move || c.lock().map(|c| c.notifications).unwrap_or(true))
-                };
-                let handle_recv = handle_srv.clone();
-                let handle_text_note = handle_srv.clone();
-                let handle_resume = handle_srv.clone();
-                let notify_text = notify_enabled.clone();
-                let notify_prompt = notify_enabled.clone();
-                let receive_notifier = crate::desktop::ReceiveNotifier::default();
-                let on_approval = Arc::new(move |ev: ApprovalEvent| match ev {
-                    ApprovalEvent::Open(req) => {
-                        // Someone is waiting for an answer: bring the window up.
-                        let what = if req.kind == "text" { "text".to_string() } else { req.label.clone() };
-                        crate::desktop::notify(
-                            &handle_srv,
-                            notify_prompt(),
-                            "Incoming transfer",
-                            &format!("{} wants to send you {what}", req.peer_name),
-                        );
-                        crate::desktop::show_main_window(&handle_srv);
-                        let _ = handle_srv.emit("incoming-request", req);
-                    }
-                    ApprovalEvent::Closed(id) => {
-                        let _ = handle_srv.emit("incoming-closed", id);
-                    }
-                });
-                let ctx = ServerContext {
-                    transfers: tm_srv,
-                    on_transfers: on_tx,
-                    peers: peers_srv,
-                    approvals: approvals_srv,
-                    on_approval,
-                    on_text: Arc::new(move |t| {
-                        crate::desktop::notify(
-                            &handle_text_note,
-                            notify_text(),
-                            "Text received",
-                            &format!("From {}", t.peer_name),
-                        );
-                        let _ = handle_text.emit("text-received", t);
-                    }),
-                    on_received: Arc::new(move |peer: &str, file: &str| {
-                        receive_notifier.file_received(&handle_recv, notify_enabled.clone(), peer, file);
-                    }),
-                    on_resume: Arc::new(move |job_id: String| {
-                        let app = handle_resume.clone();
-                        tauri::async_runtime::spawn(async move {
-                            let state = app.state::<AppState>();
-                            if let Err(e) = commands::restart_job(&app, &state, job_id).await {
-                                log::warn!("Remote resume failed: {e}");
-                            }
-                        });
-                    }),
-                };
-                if let Err(e) = run_server(cfg_srv, id_srv, ctx).await {
-                    log::error!("WireLink server stopped: {e}");
-                }
-            });
-
-            let cfg_diag = cfg_arc.clone();
-            tauri::async_runtime::spawn(async move {
-                let mut tick = interval(Duration::from_secs(3));
-                loop {
-                    tick.tick().await;
-                    if let Ok(c) = cfg_diag.lock() {
-                        let report = build_diagnostics(&c);
-                        let _ = handle_diag.emit("diagnostics-updated", report);
-                    }
-                }
-            });
-
+            match desktop::setup_tray(app.handle()) {
+                Ok(()) => app.state::<desktop::HasTray>().0.store(true, Ordering::Relaxed),
+                Err(e) => log::warn!("No tray icon: {e}"),
+            }
+            // Started at sign-in: stay in the tray instead of opening a window.
+            if !std::env::args().any(|a| a == "--minimized") || !app.state::<desktop::HasTray>().0.load(Ordering::Relaxed) || !desktop::tray_is_shown() {
+                desktop::show_main_window(app.handle());
+            }
+            start_background(app.handle(), &engine);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            commands::snapshot,
             commands::get_diagnostics,
-            commands::get_peers,
-            commands::get_config,
-            commands::save_config,
-            commands::apply_privilege_optimizations,
-            commands::request_pairing_info,
-            commands::trust_peer,
-            commands::remove_trusted_peer,
-            commands::browse_remote_dir,
-            commands::create_remote_dir,
-            commands::send_files,
-            commands::send_folder,
+            commands::update_settings,
+            commands::update_device,
+            commands::remove_device,
+            commands::start_pairing,
+            commands::respond_pairing,
+            commands::browse,
+            commands::make_folder,
             commands::send_paths,
-            commands::retry_transfer,
+            commands::download,
             commands::pause_transfer,
-            commands::pull_remote_file,
-            commands::pull_remote_folder,
-            commands::get_transfers,
             commands::cancel_transfer,
-            commands::fix_adapter_ip,
+            commands::resume_transfer,
+            commands::remove_transfer,
+            commands::clear_finished,
+            commands::transfer_files,
             commands::respond_incoming,
             commands::send_text,
-            commands::check_for_update,
-            commands::install_update,
+            commands::dismiss_text,
+            commands::open_saved,
+            commands::open_folder,
+            commands::leftover_files,
+            commands::clean_leftovers,
+            commands::personal_folders,
+            commands::measure,
+            commands::fix_adapter,
             commands::get_history,
             commands::clear_history,
+            commands::save_report,
+            commands::check_for_update,
+            commands::install_update,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running WireLink");
+        .build(tauri::generate_context!())
+        .unwrap_or_else(|e| fatal(&format!("The WireLink window could not be created: {e}")))
+        .run(|app, event| match event {
+            tauri::RunEvent::Exit => {
+                if let Some(e) = app.try_state::<Arc<Engine>>() {
+                    e.store.persist(true);
+                    e.history.flush();
+                }
+            }
+            #[cfg(target_os = "macos")]
+            tauri::RunEvent::Reopen { .. } => desktop::show_main_window(app),
+            _ => {}
+        });
 }

@@ -1,15 +1,106 @@
 name: Release (Windows, macOS, Linux)
 
-# Push a tag like v0.1.0 to build every installer and publish them on the Releases tab.
-# The tag must match the version in src-tauri/tauri.conf.json.
+# Push a tag like v1.2.3 to build every installer. The release stays a draft until all four
+# builds have finished and the update manifest covers every platform.
+# Setup of the signing secrets: docs/SIGNING.md
+#
+# Actions are pinned to full commit SHAs because this workflow handles signing keys.
+# When updating one, take the SHA from the action's own repository and change the comment too.
 on:
   push:
     tags:
       - "v*"
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
 jobs:
-  release:
+  prepare:
+    name: Check and create draft
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    outputs:
+      release_id: ${{ steps.draft.outputs.release_id }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: 22
+          package-manager-cache: false
+
+      - name: Check that the tag matches the app version
+        env:
+          TAG: ${{ github.ref_name }}
+        run: node tools/check_version.mjs "$TAG"
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch, 2026-12-22
+        with:
+          toolchain: stable
+
+      - name: Install Linux Tauri dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libxdo-dev libssl-dev
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Typecheck frontend
+        run: npx tsc --noEmit
+
+      - name: Build frontend
+        run: npm run build
+
+      - name: Rust unit tests
+        working-directory: src-tauri
+        run: cargo test --lib --locked
+
+      - name: Check dependency licences
+        run: node tools/third_party_notices.mjs --check
+
+      - name: Create the draft release
+        id: draft
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+          BODY: |
+            Cable-only file transfer and remote folder browser.
+
+            - Windows: `.exe` (recommended) or `.msi`
+            - macOS: `.dmg` (Apple Silicon `aarch64`, Intel `x64`)
+            - Linux: `.AppImage`, `.deb` or `.rpm`
+
+            Install on both computers, connect them with a cable, then pair them once.
+        run: |
+          # A re-run of this job reuses its own draft. A published release is never touched.
+          existing=$(gh api --paginate "repos/$REPO/releases?per_page=100" \
+            --jq '.[] | select(.tag_name == env.TAG) | "\(.id) \(.draft)"')
+          if [ -z "$existing" ]; then
+            id=$(gh api -X POST "repos/$REPO/releases" \
+              -f tag_name="$TAG" -f name="WireLink $TAG" -f body="$BODY" -F draft=true --jq .id)
+          elif [ "$(wc -l <<< "$existing")" -eq 1 ] && [ "${existing#* }" = "true" ]; then
+            id=${existing% *}
+          else
+            echo "::error::$TAG already has a published release or more than one draft. Remove the extra ones or use a new version."
+            exit 1
+          fi
+          echo "Draft release id: $id"
+          echo "release_id=$id" >> "$GITHUB_OUTPUT"
+
+  build:
     name: ${{ matrix.name }}
+    needs: prepare
+    # Optional protection: add required reviewers to this environment in the repository settings.
+    environment: release
     permissions:
       contents: write
     strategy:
@@ -18,36 +109,94 @@ jobs:
         include:
           - name: Linux
             platform: ubuntu-22.04
+            os: linux
+            target: x86_64-unknown-linux-gnu
             args: ""
           - name: Windows
             platform: windows-latest
+            os: windows
+            target: x86_64-pc-windows-msvc
             args: ""
           - name: macOS (Apple Silicon)
             platform: macos-latest
+            os: macos
+            target: aarch64-apple-darwin
             args: "--target aarch64-apple-darwin"
           - name: macOS (Intel)
             platform: macos-latest
+            os: macos
+            target: x86_64-apple-darwin
             args: "--target x86_64-apple-darwin"
 
     runs-on: ${{ matrix.platform }}
     steps:
-      - uses: actions/checkout@v4
+      # Only yes/no values are passed here, never the secrets themselves.
+      - name: Find out which code signing is set up
+        id: signing
+        shell: bash
+        env:
+          TARGET_OS: ${{ matrix.os }}
+          REQUIRED: ${{ vars.REQUIRE_CODE_SIGNING }}
+          APPLE: >-
+            ${{ secrets.APPLE_CERTIFICATE != '' }}
+            ${{ secrets.APPLE_CERTIFICATE_PASSWORD != '' }}
+            ${{ secrets.APPLE_ID != '' }}
+            ${{ secrets.APPLE_PASSWORD != '' }}
+            ${{ secrets.APPLE_TEAM_ID != '' }}
+          AZURE: >-
+            ${{ secrets.AZURE_TENANT_ID != '' }}
+            ${{ secrets.AZURE_CLIENT_ID != '' }}
+            ${{ secrets.AZURE_CLIENT_SECRET != '' }}
+            ${{ secrets.AZURE_SIGNING_ENDPOINT != '' }}
+            ${{ secrets.AZURE_SIGNING_ACCOUNT != '' }}
+            ${{ secrets.AZURE_SIGNING_PROFILE != '' }}
+          PFX: >-
+            ${{ secrets.WINDOWS_CERTIFICATE != '' }}
+            ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD != '' }}
+        run: |
+          # all set -> 0, none set -> 1, some set -> stop the build
+          complete() {
+            case "$2" in
+              *true*false* | *false*true*) echo "::error::$1 signing is only partly set up. See docs/SIGNING.md."; exit 1 ;;
+              *true*) return 0 ;;
+              *) return 1 ;;
+            esac
+          }
+          mode=none
+          if [ "$TARGET_OS" = macos ]; then
+            if complete Apple "$APPLE"; then mode=apple; fi
+          elif [ "$TARGET_OS" = windows ]; then
+            if complete "Azure Artifact" "$AZURE"; then mode=azure
+            elif complete "Windows certificate" "$PFX"; then mode=pfx; fi
+          else
+            mode=not-needed
+          fi
+          if [ "$mode" = none ]; then
+            if [ "$REQUIRED" = true ]; then
+              echo "::error::REQUIRE_CODE_SIGNING is on but no signing secrets are set for $TARGET_OS."
+              exit 1
+            fi
+            echo "::warning::This $TARGET_OS build will not be code signed. See docs/SIGNING.md."
+          fi
+          echo "mode=$mode" >> "$GITHUB_OUTPUT"
 
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
-          node-version: 20
-          cache: npm
+          persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@stable
+      # No dependency caches here: a release should not reuse files written by another run.
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with:
-          targets: ${{ contains(matrix.platform, 'macos') && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
+          node-version: 22
+          package-manager-cache: false
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch, 2026-12-22
         with:
-          workspaces: src-tauri
+          toolchain: stable
+          targets: ${{ matrix.target }}
 
       - name: Install Linux Tauri dependencies
-        if: matrix.platform == 'ubuntu-22.04'
+        if: matrix.os == 'linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libxdo-dev libssl-dev
@@ -55,25 +204,161 @@ jobs:
       - name: Install frontend dependencies
         run: npm ci
 
-      - name: Build and publish installers
-        uses: tauri-apps/tauri-action@v0
+      # Vite copies public/ into the app, so the notices ship inside every build.
+      - name: Write third-party notices
+        run: node tools/third_party_notices.mjs public/THIRD_PARTY_NOTICES.txt
+
+      # Tauri treats an empty APPLE_* variable as set, so they are only exported when used.
+      - name: Set up Apple signing and notarization
+        if: steps.signing.outputs.mode == 'apple'
+        shell: bash
+        env:
+          CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          ID: ${{ secrets.APPLE_ID }}
+          PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          {
+            echo "APPLE_CERTIFICATE=$(tr -d '\r\n' <<< "$CERTIFICATE")"
+            echo "APPLE_CERTIFICATE_PASSWORD=$CERTIFICATE_PASSWORD"
+            echo "APPLE_ID=$ID"
+            echo "APPLE_PASSWORD=$PASSWORD"
+            echo "APPLE_TEAM_ID=$TEAM_ID"
+          } >> "$GITHUB_ENV"
+
+      - name: Install the Azure Artifact Signing tool
+        if: steps.signing.outputs.mode == 'azure'
+        run: cargo install artifact-signing-cli --version 0.12.0 --locked
+
+      - name: Set up Azure Artifact Signing
+        if: steps.signing.outputs.mode == 'azure'
+        shell: pwsh
+        env:
+          TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          ENDPOINT: ${{ secrets.AZURE_SIGNING_ENDPOINT }}
+          ACCOUNT: ${{ secrets.AZURE_SIGNING_ACCOUNT }}
+          PROFILE_NAME: ${{ secrets.AZURE_SIGNING_PROFILE }}
+        run: |
+          $sign = @{
+            cmd  = 'artifact-signing-cli'
+            args = @('-e', $env:ENDPOINT, '-a', $env:ACCOUNT, '-c', $env:PROFILE_NAME, '-d', 'WireLink', '%1')
+          }
+          @{ bundle = @{ windows = @{ signCommand = $sign } } } | ConvertTo-Json -Depth 6 |
+            Set-Content src-tauri/tauri.signing.conf.json
+          @(
+            "AZURE_TENANT_ID=$env:TENANT_ID"
+            "AZURE_CLIENT_ID=$env:CLIENT_ID"
+            "AZURE_CLIENT_SECRET=$env:CLIENT_SECRET"
+          ) | Add-Content $env:GITHUB_ENV
+
+      - name: Set up the Windows certificate
+        if: steps.signing.outputs.mode == 'pfx'
+        shell: pwsh
+        env:
+          CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
+          CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+          TIMESTAMP_URL: ${{ vars.WINDOWS_TIMESTAMP_URL || 'http://timestamp.digicert.com' }}
+        run: |
+          $pfx = Join-Path $env:RUNNER_TEMP 'signing.pfx'
+          # Accepts plain base64 and the output of certutil -encode.
+          $base64 = $env:CERTIFICATE -replace '-----[^-]+-----', '' -replace '\s', ''
+          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($base64))
+          $password = ConvertTo-SecureString $env:CERTIFICATE_PASSWORD -AsPlainText -Force
+          $cert = Import-PfxCertificate -FilePath $pfx -CertStoreLocation Cert:\CurrentUser\My -Password $password |
+            Where-Object HasPrivateKey | Select-Object -First 1
+          Remove-Item $pfx
+          if (-not $cert) { throw 'WINDOWS_CERTIFICATE holds no certificate with a private key.' }
+          @{ bundle = @{ windows = @{
+            certificateThumbprint = $cert.Thumbprint
+            digestAlgorithm       = 'sha256'
+            timestampUrl          = $env:TIMESTAMP_URL
+          } } } | ConvertTo-Json -Depth 6 | Set-Content src-tauri/tauri.signing.conf.json
+
+      # v0.6.2 is what the @v0 tag pointed to. v1 renames the macOS update files and writes
+      # api.github.com download links, so moving to it needs an update test first.
+      - name: Build and upload installers to the draft
+        uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # v0.6.2
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          # Signs the update packages. Optional: without these secrets the release is built
-          # without auto-update files.
+          # Signs the update packages. Never replace this key: installed copies only accept
+          # updates signed with it.
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
-          tagName: ${{ github.ref_name }}
-          releaseName: "WireLink ${{ github.ref_name }}"
-          releaseBody: |
-            Cable-only file transfer and remote folder browser.
+          releaseId: ${{ needs.prepare.outputs.release_id }}
+          # The publish job writes latest.json once. Parallel jobs editing it can lose entries.
+          includeUpdaterJson: false
+          args: >-
+            ${{ matrix.args }}
+            ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' && '--config src-tauri/tauri.release.conf.json' || '' }}
+            ${{ (steps.signing.outputs.mode == 'azure' || steps.signing.outputs.mode == 'pfx') && '--config src-tauri/tauri.signing.conf.json' || '' }}
 
-            - Windows: `.exe` (recommended) or `.msi`
-            - macOS: `.dmg` (Apple Silicon `aarch64`, Intel `x64`)
-            - Linux: `.AppImage`, `.deb` or `.rpm`
+      - name: Check the macOS signature and notarization
+        if: steps.signing.outputs.mode == 'apple'
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          app="src-tauri/target/$TARGET/release/bundle/macos/WireLink.app"
+          codesign --verify --deep --strict --verbose=2 "$app"
+          xcrun stapler validate "$app"
 
-            Install on both computers, then pair them on each side.
-          releaseDraft: false
-          prerelease: false
-          args: ${{ matrix.args }} ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' && '--config src-tauri/tauri.release.conf.json' || '' }}
+      - name: Check the Windows signatures
+        if: steps.signing.outputs.mode == 'azure' || steps.signing.outputs.mode == 'pfx'
+        shell: pwsh
+        run: |
+          $files = @(Get-ChildItem src-tauri/target/release/bundle/nsis/*.exe, src-tauri/target/release/bundle/msi/*.msi)
+          if ($files.Count -lt 2) { throw 'Expected an .exe and an .msi installer.' }
+          foreach ($file in $files) {
+            $signature = Get-AuthenticodeSignature $file
+            "$($signature.Status)  $($file.Name)"
+            if ($signature.Status -ne 'Valid') { throw "$($file.Name) is not validly signed." }
+          }
+
+  publish:
+    name: Verify and publish
+    needs: [prepare, build]
+    runs-on: ubuntu-latest
+    # With required reviewers on this environment, test the draft before approving this job.
+    environment: release
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      REPO: ${{ github.repository }}
+      TAG: ${{ github.ref_name }}
+      RELEASE_ID: ${{ needs.prepare.outputs.release_id }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: 22
+          package-manager-cache: false
+
+      - name: Write latest.json
+        run: |
+          work="$RUNNER_TEMP/release"
+          mkdir -p "$work/sigs"
+          gh api "repos/$REPO/releases/$RELEASE_ID" > "$work/release.json"
+          gh api "repos/$REPO/releases/$RELEASE_ID/assets?per_page=100" > "$work/assets.json"
+          jq -r '.[] | select(.name | endswith(".sig")) | "\(.id) \(.name)"' "$work/assets.json" |
+            while read -r id name; do
+              gh api -H "Accept: application/octet-stream" "repos/$REPO/releases/assets/$id" > "$work/sigs/$name"
+            done
+          node tools/release_manifest.mjs build --assets "$work/assets.json" --release "$work/release.json" \
+            --sigs "$work/sigs" --repo "$REPO" --out "$work/latest.json"
+          gh release upload "$TAG" "$work/latest.json" --repo "$REPO" --clobber
+
+      - name: Verify the uploaded latest.json
+        run: |
+          id=$(gh api "repos/$REPO/releases/$RELEASE_ID/assets?per_page=100" --jq '.[] | select(.name == "latest.json") | .id')
+          gh api -H "Accept: application/octet-stream" "repos/$REPO/releases/assets/$id" > "$RUNNER_TEMP/uploaded.json"
+          node tools/release_manifest.mjs check "$RUNNER_TEMP/uploaded.json" --tag "$TAG"
+
+      - name: Publish the release
+        run: gh api -X PATCH "repos/$REPO/releases/$RELEASE_ID" -F draft=false -f make_latest=true --jq .html_url

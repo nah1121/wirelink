@@ -1,17 +1,22 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Run with sudo on macOS to tune Thunderbolt Bridge MTU to 9000
-# for symmetric Mac <-> Windows USB4/Thunderbolt transfers.
+# Optional: larger packets on the Thunderbolt Bridge, for faster transfers when the other
+# computer uses the same value. This script changes a system setting, so run the script
+# (never WireLink itself) with sudo:
+#   sudo ./setup-macos-thunderbolt.sh [interface] [mtu]
 
 IFACE="${1:-bridge0}"
 MTU="${2:-9000}"
 
-echo "[WireLink] Checking interface $IFACE..."
+if ! [[ "$IFACE" =~ ^[a-z][a-z0-9]{1,14}$ && "$MTU" =~ ^[0-9]{4,5}$ ]]; then
+  echo "[WireLink] Invalid interface name or MTU." >&2
+  exit 1
+fi
+
 if ifconfig "$IFACE" >/dev/null 2>&1; then
   echo "[WireLink] Setting MTU=$MTU on $IFACE"
   ifconfig "$IFACE" mtu "$MTU"
-  ifconfig "$IFACE" | grep -E "mtu|inet "
 else
-  echo "[WireLink] Interface $IFACE not found. Verify Thunderbolt Bridge is enabled in System Settings > Network."
+  echo "[WireLink] $IFACE was not found. Check that Thunderbolt Bridge is turned on in System Settings > Network."
 fi

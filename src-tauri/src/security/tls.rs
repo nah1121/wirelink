@@ -1,4 +1,3 @@
-use crate::config::AppConfig;
 use crate::error::{Result, WireLinkError};
 use rcgen::{generate_simple_self_signed, CertifiedKey};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
@@ -6,18 +5,34 @@ use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::{ClientConfig, DistinguishedName, ServerConfig};
 use sha2::{Digest, Sha256};
 use std::fs;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 /// Answers "is this certificate fingerprint one of my paired peers?" using the live config,
 /// so a peer paired while the server is running is accepted without a restart.
 pub type TrustFn = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
-/// This device's identity, set once at startup so every outgoing connection can present
-/// its client certificate to the peer's server.
-static LOCAL_IDENTITY: OnceLock<DeviceIdentity> = OnceLock::new();
+/// The cryptography used everywhere. rustls marks `ring` as deprecated only because it has no
+/// post-quantum key exchange; the alternative needs a C toolchain on every build machine.
+#[allow(deprecated)]
+pub fn provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
 
-pub fn set_local_identity(identity: DeviceIdentity) {
-    let _ = LOCAL_IDENTITY.set(identity);
+/// Application protocol name that asks the server for the pairing exchange instead of a transfer.
+pub const PAIRING_ALPN: &[u8] = b"wirelink-pair/1";
+
+/// Create or replace a file only this user can read.
+fn write_private(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path)?;
+        f.write_all(data)?;
+        f.sync_all()
+    }
+    #[cfg(not(unix))]
+    crate::config::write_atomic(path, data)
 }
 
 #[derive(Clone)]
@@ -28,35 +43,44 @@ pub struct DeviceIdentity {
 }
 
 impl DeviceIdentity {
-    pub fn load_or_generate(device_name: &str) -> Result<Self> {
-        let dir = AppConfig::config_dir();
-        fs::create_dir_all(&dir)?;
+    /// Load this computer's identity, creating it on first use. A damaged identity is an error
+    /// and never replaced silently: a new one would break every pairing.
+    pub fn load_or_generate(dir: &std::path::Path) -> Result<Self> {
+        fs::create_dir_all(dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+        }
         let cert_path = dir.join("device.cert.der");
         let key_path = dir.join("device.key.der");
-
-        let (cert_der, key_der) = if cert_path.exists() && key_path.exists() {
-            (fs::read(&cert_path)?, fs::read(&key_path)?)
+        let me = if cert_path.exists() && key_path.exists() {
+            let key_der = fs::read(&key_path)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600));
+            }
+            Self::from_parts(fs::read(&cert_path)?, key_der)
         } else {
-            let subject_alt_names = vec![
-                "wirelink.local".to_string(),
-                device_name.replace(' ', "-"),
-            ];
-            let CertifiedKey { cert, key_pair } =
-                generate_simple_self_signed(subject_alt_names)
-                    .map_err(|e| WireLinkError::Tls(e.to_string()))?;
-            let c = cert.der().to_vec();
-            let k = key_pair.serialize_der();
-            fs::write(&cert_path, &c)?;
-            fs::write(&key_path, &k)?;
-            (c, k)
+            let me = Self::generate()?;
+            write_private(&key_path, &me.key_der)?;
+            write_private(&cert_path, &me.cert_der)?;
+            me
         };
+        me.build_server_config(Arc::new(|_| false))
+            .map_err(|_| WireLinkError::Tls("This computer's identity files are damaged.".into()))?;
+        Ok(me)
+    }
 
-        let fingerprint_sha256 = sha256_hex(&cert_der);
-        Ok(Self {
-            cert_der,
-            key_der,
-            fingerprint_sha256,
-        })
+    fn from_parts(cert_der: Vec<u8>, key_der: Vec<u8>) -> Self {
+        Self { fingerprint_sha256: sha256_hex(&cert_der), cert_der, key_der }
+    }
+
+    pub fn generate() -> Result<Self> {
+        let CertifiedKey { cert, key_pair } = generate_simple_self_signed(vec!["wirelink.local".to_string()])
+            .map_err(|e| WireLinkError::Tls(e.to_string()))?;
+        Ok(Self::from_parts(cert.der().to_vec(), key_pair.serialize_der()))
     }
 
     /// Server config that **requires** a client certificate and accepts only fingerprints that
@@ -65,22 +89,33 @@ impl DeviceIdentity {
     pub fn build_server_config(&self, is_trusted: TrustFn) -> Result<Arc<ServerConfig>> {
         let cert = CertificateDer::from(self.cert_der.clone());
         let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(self.key_der.clone()));
-        let cfg = ServerConfig::builder()
+        let mut cfg = ServerConfig::builder_with_provider(Arc::new(provider()))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .map_err(|e| WireLinkError::Tls(e.to_string()))?
             .with_client_cert_verifier(Arc::new(TrustedClientVerifier { is_trusted }))
             .with_single_cert(vec![cert], key)
             .map_err(|e| WireLinkError::Tls(e.to_string()))?;
+        // A resumed session would skip the certificate check, so a removed computer could return.
+        cfg.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
+        cfg.send_tls13_tickets = 0;
         Ok(Arc::new(cfg))
     }
 
-    /// Build a TLS 1.3 client config that enforces certificate fingerprint pinning (TOFU)
-    /// and presents this device's own certificate for the peer's mutual-TLS check.
-    pub fn build_pinned_client_config(expected_sha256_hex: &str) -> Result<Arc<ClientConfig>> {
-        let me = LOCAL_IDENTITY
-            .get()
-            .ok_or_else(|| WireLinkError::Tls("Local device identity is not initialised".into()))?;
-        Self::build_client_config_with(me, expected_sha256_hex)
+    /// For the pairing exchange only: any client certificate is allowed, because the point is to get
+    /// to know it. This config never reaches the file-transfer code.
+    pub fn build_pairing_server_config(&self) -> Result<Arc<ServerConfig>> {
+        let mut cfg = (*self.build_server_config(Arc::new(|_| true))?).clone();
+        cfg.alpn_protocols = vec![PAIRING_ALPN.to_vec()];
+        Ok(Arc::new(cfg))
     }
 
+    pub fn build_pairing_client_config(&self, expected_sha256_hex: &str) -> Result<Arc<ClientConfig>> {
+        let mut cfg = (*Self::build_client_config_with(self, expected_sha256_hex)?).clone();
+        cfg.alpn_protocols = vec![PAIRING_ALPN.to_vec()];
+        Ok(Arc::new(cfg))
+    }
+
+    /// TLS 1.3 client config that accepts only the pinned certificate and presents our own.
     pub fn build_client_config_with(
         me: &DeviceIdentity,
         expected_sha256_hex: &str,
@@ -90,11 +125,14 @@ impl DeviceIdentity {
         });
         let cert = CertificateDer::from(me.cert_der.clone());
         let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(me.key_der.clone()));
-        let cfg = ClientConfig::builder()
+        let mut cfg = ClientConfig::builder_with_provider(Arc::new(provider()))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .map_err(|e| WireLinkError::Tls(e.to_string()))?
             .dangerous()
             .with_custom_certificate_verifier(verifier)
             .with_client_auth_cert(vec![cert], key)
             .map_err(|e| WireLinkError::Tls(e.to_string()))?;
+        cfg.resumption = rustls::client::Resumption::disabled();
         Ok(Arc::new(cfg))
     }
 }
@@ -140,16 +178,11 @@ impl ClientCertVerifier for TrustedClientVerifier {
 
     fn verify_tls12_signature(
         &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &rustls::DigitallySignedStruct,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &rustls::DigitallySignedStruct,
     ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls12_signature(
-            message,
-            cert,
-            dss,
-            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
-        )
+        Err(rustls::Error::General("TLS 1.2 is not supported".into()))
     }
 
     fn verify_tls13_signature(
@@ -162,12 +195,12 @@ impl ClientCertVerifier for TrustedClientVerifier {
             message,
             cert,
             dss,
-            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+            &provider().signature_verification_algorithms,
         )
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        rustls::crypto::ring::default_provider()
+        provider()
             .signature_verification_algorithms
             .supported_schemes()
     }
@@ -200,16 +233,11 @@ impl rustls::client::danger::ServerCertVerifier for PinnedCertVerifier {
 
     fn verify_tls12_signature(
         &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &rustls::DigitallySignedStruct,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &rustls::DigitallySignedStruct,
     ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls12_signature(
-            message,
-            cert,
-            dss,
-            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
-        )
+        Err(rustls::Error::General("TLS 1.2 is not supported".into()))
     }
 
     fn verify_tls13_signature(
@@ -222,12 +250,12 @@ impl rustls::client::danger::ServerCertVerifier for PinnedCertVerifier {
             message,
             cert,
             dss,
-            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+            &provider().signature_verification_algorithms,
         )
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        rustls::crypto::ring::default_provider()
+        provider()
             .signature_verification_algorithms
             .supported_schemes()
     }
@@ -236,21 +264,13 @@ impl rustls::client::danger::ServerCertVerifier for PinnedCertVerifier {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rcgen::{generate_simple_self_signed, CertifiedKey};
     use rustls::pki_types::ServerName;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
     use tokio_rustls::{TlsAcceptor, TlsConnector};
 
     fn identity() -> DeviceIdentity {
-        let CertifiedKey { cert, key_pair } =
-            generate_simple_self_signed(vec!["wirelink.local".to_string()]).unwrap();
-        let cert_der = cert.der().to_vec();
-        DeviceIdentity {
-            fingerprint_sha256: sha256_hex(&cert_der),
-            cert_der,
-            key_der: key_pair.serialize_der(),
-        }
+        DeviceIdentity::generate().unwrap()
     }
 
     /// Start a one-shot echo server that trusts only `trusted_fp`. Returns its address and a
@@ -259,7 +279,7 @@ mod tests {
         server: &DeviceIdentity,
         trusted_fp: String,
     ) -> (std::net::SocketAddr, tokio::task::JoinHandle<bool>) {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = provider().install_default();
         let cfg = server
             .build_server_config(Arc::new(move |fp: &str| fp == trusted_fp))
             .unwrap();
@@ -322,7 +342,9 @@ mod tests {
         let (server, paired) = (identity(), identity());
         let (addr, srv) = start_server(&server, paired.fingerprint_sha256.clone()).await;
         let no_cert = Arc::new(
-            ClientConfig::builder()
+            ClientConfig::builder_with_provider(Arc::new(provider()))
+                .with_safe_default_protocol_versions()
+                .unwrap()
                 .dangerous()
                 .with_custom_certificate_verifier(Arc::new(PinnedCertVerifier {
                     expected_sha256_hex: server.fingerprint_sha256.clone(),

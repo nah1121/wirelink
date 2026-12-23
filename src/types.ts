@@ -1,37 +1,10 @@
-export type CableKind =
-  | "usb4_thunderbolt"
-  | "direct_ethernet"
-  | "usb_ethernet_adapter"
-  | "unknown_wired";
-
-export interface CableInterface {
-  name: string;
-  ip: string;
-  netmask: string;
-  ipv6_link_local?: string | null;
-  kind: CableKind;
-  has_default_gateway: boolean;
-  is_link_local: boolean;
-  mtu?: number | null;
-  speed_hint_mbps?: number | null;
-  eligible_for_binding: boolean;
-  note: string;
-}
-
-export interface DiagnosticReport {
-  has_cable_link: boolean;
-  active_interfaces: CableInterface[];
-  status: "ready" | "waiting_for_ip" | "no_cable_detected" | "possible_charge_only_or_non_usb4";
-  headline: string;
-  recommendations: string[];
-  is_elevated: boolean;
-  elevated_mode_enabled: boolean;
-  privilege_notes: string[];
-}
+/* Mirrors what the Rust side sends. Times are Unix seconds. */
 
 export type Reachability = "unknown" | "reachable" | "refused" | "timed_out" | "unreachable";
+export type CableKind = "usb4_thunderbolt" | "direct_ethernet" | "usb_ethernet_adapter" | "unknown_wired";
+export type DuplicatePolicy = "rename" | "replace" | "skip";
 
-export interface PeerInfo {
+export interface Peer {
   device_id: string;
   device_name: string;
   os: string;
@@ -39,10 +12,83 @@ export interface PeerInfo {
   port: number;
   interface_name: string;
   cable_kind: CableKind;
-  fingerprint_sha256: string;
   trusted: boolean;
+  reachability: Reachability;
+  proto: number;
+  identity_changed: boolean;
+}
+
+export interface Device {
+  device_id: string;
+  name: string;
+  os: string;
   last_seen_epoch: number;
-  reachability?: Reachability;
+  auto_accept: boolean;
+  allow_browse: boolean;
+  mark_downloads: boolean;
+}
+
+export interface Settings {
+  device_name: string;
+  shared_dir: string;
+  shared_warning: string | null;
+  download_dir: string;
+  auto_accept: boolean;
+  duplicate_policy: DuplicatePolicy;
+  history_enabled: boolean;
+  start_with_windows: boolean;
+  close_to_tray: boolean;
+  notifications: boolean;
+  onboarded: boolean;
+}
+
+export type BatchState =
+  | "preparing" | "queued" | "awaiting_approval" | "active" | "waiting_for_peer" | "paused"
+  | "completed" | "partial" | "failed" | "cancelled" | "declined";
+
+export interface Batch {
+  id: string;
+  direction: "send" | "receive";
+  local: boolean;
+  peer_id: string;
+  peer_name: string;
+  label: string;
+  state: BatchState;
+  note: string | null;
+  stopped_by_peer: boolean;
+  file_count: number;
+  files_done: number;
+  files_failed: number;
+  files_skipped: number;
+  total_bytes: number;
+  done_bytes: number;
+  speed: number;
+  eta_secs: number | null;
+  current_file: string;
+  problems: string[];
+  problem_count: number;
+  saved_path: string | null;
+  created_epoch: number;
+  finished_epoch: number;
+  can_pause: boolean;
+  can_resume: boolean;
+  can_retry: boolean;
+}
+
+export interface FileItem {
+  id: string;
+  rel: string;
+  is_dir: boolean;
+  size: number;
+  state: "queued" | "active" | "done" | "failed" | "skipped";
+  done_bytes: number;
+  error: string | null;
+  saved_path: string | null;
+}
+
+export interface FilesPage {
+  total: number;
+  files: FileItem[];
 }
 
 export interface RemoteEntry {
@@ -53,39 +99,9 @@ export interface RemoteEntry {
   modified_epoch: number;
 }
 
-export type TransferDirection = "send" | "receive";
-export type TransferStatus =
-  | "queued"
-  | "awaiting_approval"
-  | "hashing"
-  | "transferring"
-  | "verifying"
-  | "completed"
-  | "failed"
-  | "cancelled"
-  | "paused"
-  | "declined"
-  | "skipped";
-
-export interface TransferJob {
-  id: string;
-  direction: TransferDirection;
-  peer_name: string;
-  file_name: string;
-  relative_path: string;
-  total_bytes: number;
-  transferred_bytes: number;
-  speed_bytes_per_sec: number;
-  blake3_hex?: string | null;
-  status: TransferStatus;
-  error?: string | null;
-  resumed_from_byte: number;
-  saved_path?: string | null;
-  can_resume?: boolean;
-}
-
 export interface IncomingRequest {
   request_id: string;
+  peer_id: string;
   peer_name: string;
   kind: "files" | "text";
   label: string;
@@ -93,45 +109,15 @@ export interface IncomingRequest {
   total_bytes: number;
 }
 
-export interface HistoryEntry {
-  id: string;
-  direction: TransferDirection;
-  peer_name: string;
-  file_name: string;
-  total_bytes: number;
-  status: TransferStatus;
-  error?: string | null;
-  saved_path?: string | null;
-  finished_epoch: number;
-}
-
-export type DuplicatePolicy = "rename" | "replace" | "skip";
-
-export interface AppConfig {
+export interface PairingView {
+  session_id: string;
+  stage: "connecting" | "compare" | "waiting" | "done" | "failed";
   device_id: string;
-  device_name: string;
-  shared_dir: string;
-  download_dir: string;
-  listen_port: number;
-  elevated_mode: boolean;
-  target_usb4_mtu: number;
-  require_pairing_pin: boolean;
-  trusted_peers: Record<string, string>;
-  auto_accept: boolean;
-  duplicate_policy: DuplicatePolicy;
-  history_enabled: boolean;
-  start_with_windows: boolean;
-  close_to_tray: boolean;
-  notifications: boolean;
-}
-
-export interface PairingPrompt {
-  peer_id: string;
   peer_name: string;
-  ip: string;
-  fingerprint_sha256: string;
-  fingerprint_short: string;
-  pin: string;
+  code: string | null;
+  incoming: boolean;
+  replaces: boolean;
+  message: string | null;
 }
 
 export interface ReceivedText {
@@ -141,8 +127,61 @@ export interface ReceivedText {
   received_epoch: number;
 }
 
+export interface Adapter {
+  name: string;
+  description: string;
+  ip: string;
+  kind: CableKind;
+  has_default_gateway: boolean;
+  is_link_local: boolean;
+  speed_hint_mbps: number | null;
+  eligible_for_binding: boolean;
+  note: string;
+}
+
+export interface Diagnostics {
+  has_cable_link: boolean;
+  active_interfaces: Adapter[];
+  status: "ready" | "waiting_for_ip" | "no_cable_detected" | "router_only" | "listener_failed";
+  headline: string;
+  recommendations: string[];
+  os: string;
+}
+
+export interface HistoryEntry {
+  id: string;
+  direction: "send" | "receive";
+  peer_name: string;
+  file_name: string;
+  total_bytes: number;
+  status: string;
+  error: string | null;
+  saved_path: string | null;
+  finished_epoch: number;
+  file_count: number;
+  files_failed: number;
+  text: string | null;
+}
+
+export interface Snapshot {
+  version: string;
+  os: string;
+  settings: Settings;
+  devices: Device[];
+  peers: Peer[];
+  transfers: Batch[];
+  requests: IncomingRequest[];
+  texts: ReceivedText[];
+  notes: string[];
+}
+
+export interface Amount {
+  files: number;
+  bytes: number;
+}
+
 export interface UpdateInfo {
   version: string;
   current: string;
-  notes?: string | null;
+  notes: string | null;
 }

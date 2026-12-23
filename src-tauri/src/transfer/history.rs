@@ -1,12 +1,13 @@
 //! Persistent log of finished transfers (`history.json` next to the config).
 
-use crate::config::AppConfig;
-use crate::transfer::manager::{TransferDirection, TransferJob, TransferStatus};
+use crate::config::{lock, write_atomic};
+use crate::network::discovery::now_epoch;
+use crate::transfer::store::{BatchState, BatchView, TransferDirection};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 const MAX_ENTRIES: usize = 1000;
 
@@ -17,10 +18,18 @@ pub struct HistoryEntry {
     pub peer_name: String,
     pub file_name: String,
     pub total_bytes: u64,
-    pub status: TransferStatus,
+    /// A `BatchState` name; entries from 0.2 may also say "skipped".
+    pub status: String,
     pub error: Option<String>,
     pub saved_path: Option<String>,
     pub finished_epoch: u64,
+    #[serde(default)]
+    pub file_count: u32,
+    #[serde(default)]
+    pub files_failed: u32,
+    /// Set for a text message.
+    #[serde(default)]
+    pub text: Option<String>,
 }
 
 struct Inner {
@@ -36,16 +45,16 @@ pub struct History {
 }
 
 impl History {
-    pub fn load(enabled: bool) -> Self {
-        let path = AppConfig::config_dir().join("history.json");
-        Self::load_from(path, enabled)
-    }
-
     pub fn load_from(path: PathBuf, enabled: bool) -> Self {
-        let entries = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|t| serde_json::from_str::<Vec<HistoryEntry>>(&t).ok())
-            .unwrap_or_default();
+        let entries = match std::fs::read_to_string(&path).map(|t| serde_json::from_str::<Vec<HistoryEntry>>(&t)) {
+            Ok(Ok(e)) => e,
+            Ok(Err(_)) => {
+                // Keep a damaged history aside instead of overwriting it.
+                let _ = std::fs::rename(&path, path.with_extension("damaged.json"));
+                Vec::new()
+            }
+            Err(_) => Vec::new(),
+        };
         let h = Self {
             path,
             inner: Arc::new(Mutex::new(Inner { entries, dirty: false })),
@@ -65,65 +74,87 @@ impl History {
         self.enabled.store(on, Ordering::Relaxed);
     }
 
-    pub fn record(&self, job: &TransferJob) {
+    pub fn record_batch(&self, b: &BatchView) {
+        let status = match b.state {
+            BatchState::Completed => "completed",
+            BatchState::Partial => "partial",
+            BatchState::Cancelled => "cancelled",
+            BatchState::Declined => "declined",
+            _ => "failed",
+        };
+        self.push(HistoryEntry {
+            id: b.id.clone(),
+            direction: b.direction,
+            peer_name: b.peer_name.clone(),
+            file_name: b.label.clone(),
+            total_bytes: b.total_bytes,
+            status: status.into(),
+            error: b.note.clone(),
+            saved_path: b.saved_path.clone(),
+            finished_epoch: now_epoch(),
+            file_count: b.file_count,
+            files_failed: b.files_failed + b.problem_count,
+            text: None,
+        });
+    }
+
+    pub fn record_text(&self, id: String, direction: TransferDirection, peer_name: String, text: String) {
+        self.push(HistoryEntry {
+            id,
+            direction,
+            peer_name,
+            file_name: text.chars().take(80).collect(),
+            total_bytes: text.len() as u64,
+            status: "completed".into(),
+            error: None,
+            saved_path: None,
+            finished_epoch: now_epoch(),
+            file_count: 0,
+            files_failed: 0,
+            text: Some(text),
+        });
+    }
+
+    fn push(&self, entry: HistoryEntry) {
         if !self.enabled.load(Ordering::Relaxed) {
             return;
         }
-        let entry = HistoryEntry {
-            id: job.id.clone(),
-            direction: job.direction,
-            peer_name: job.peer_name.clone(),
-            file_name: job.file_name.clone(),
-            total_bytes: job.total_bytes,
-            status: job.status,
-            error: job.error.clone(),
-            saved_path: job.saved_path.clone(),
-            finished_epoch: SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0),
-        };
-        if let Ok(mut g) = self.inner.lock() {
-            g.entries.retain(|e| e.id != entry.id);
-            g.entries.push(entry);
-            let len = g.entries.len();
-            if len > MAX_ENTRIES {
-                g.entries.drain(0..len - MAX_ENTRIES);
-            }
-            g.dirty = true;
-        }
+        let mut g = lock(&self.inner);
+        g.entries.retain(|e| e.id != entry.id);
+        g.entries.push(entry);
+        let extra = g.entries.len().saturating_sub(MAX_ENTRIES);
+        g.entries.drain(..extra);
+        g.dirty = true;
+    }
+
+    pub fn get(&self, id: &str) -> Option<HistoryEntry> {
+        lock(&self.inner).entries.iter().find(|e| e.id == id).cloned()
     }
 
     /// Newest first.
     pub fn list(&self) -> Vec<HistoryEntry> {
-        self.inner
-            .lock()
-            .map(|g| g.entries.iter().rev().cloned().collect())
-            .unwrap_or_default()
+        lock(&self.inner).entries.iter().rev().cloned().collect()
     }
 
     pub fn clear(&self) {
-        if let Ok(mut g) = self.inner.lock() {
-            g.entries.clear();
-            g.dirty = true;
-        }
+        let mut g = lock(&self.inner);
+        g.entries.clear();
+        g.dirty = true;
+        drop(g);
         self.flush();
     }
 
     pub fn flush(&self) {
-        let snapshot = {
-            let Ok(mut g) = self.inner.lock() else { return };
-            if !g.dirty {
-                return;
-            }
-            g.dirty = false;
-            g.entries.clone()
-        };
-        if let Some(dir) = self.path.parent() {
-            let _ = std::fs::create_dir_all(dir);
+        // Held across the write so a background flush cannot bring back cleared entries.
+        let mut g = lock(&self.inner);
+        if !g.dirty {
+            return;
         }
-        if let Ok(json) = serde_json::to_string(&snapshot) {
-            let _ = std::fs::write(&self.path, json);
+        if let Ok(json) = serde_json::to_vec(&g.entries) {
+            match write_atomic(&self.path, &json) {
+                Ok(()) => g.dirty = false,
+                Err(e) => log::warn!("Could not save the history: {e}"),
+            }
         }
     }
 }
@@ -132,42 +163,18 @@ impl History {
 mod tests {
     use super::*;
 
-    fn job(id: &str, status: TransferStatus) -> TransferJob {
-        TransferJob {
-            id: id.into(),
-            direction: TransferDirection::Receive,
-            peer_name: "pc".into(),
-            file_name: format!("{id}.bin"),
-            relative_path: format!("{id}.bin"),
-            total_bytes: 10,
-            transferred_bytes: 10,
-            speed_bytes_per_sec: 0,
-            blake3_hex: None,
-            status,
-            error: None,
-            resumed_from_byte: 0,
-            saved_path: None,
-            can_resume: false,
-            remote_id: None,
-        }
-    }
-
     #[test]
-    fn records_newest_first_persists_and_respects_the_switch() {
+    fn old_entries_load_and_new_ones_persist_newest_first() {
         let path = std::env::temp_dir().join(format!("wirelink_hist_{}.json", std::process::id()));
-        let _ = std::fs::remove_file(&path);
+        std::fs::write(&path, r#"[{"id":"a","direction":"send","peer_name":"pc","file_name":"a.bin","total_bytes":1,"status":"skipped","error":null,"saved_path":null,"finished_epoch":5}]"#).unwrap();
         let h = History::load_from(path.clone(), true);
-        h.record(&job("a", TransferStatus::Completed));
-        h.record(&job("b", TransferStatus::Failed));
+        h.record_text("b".into(), TransferDirection::Receive, "pc".into(), "hello".into());
         h.set_enabled(false);
-        h.record(&job("c", TransferStatus::Completed));
-        let ids: Vec<_> = h.list().into_iter().map(|e| e.id).collect();
-        assert_eq!(ids, vec!["b", "a"]);
-
+        h.record_text("c".into(), TransferDirection::Receive, "pc".into(), "private".into());
         h.flush();
-        let reloaded = History::load_from(path.clone(), true);
-        assert_eq!(reloaded.list().len(), 2);
-        reloaded.clear();
+        let r = History::load_from(path.clone(), true);
+        assert_eq!(r.list().iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), ["b", "a"]);
+        r.clear();
         assert!(History::load_from(path.clone(), true).list().is_empty());
         let _ = std::fs::remove_file(path);
     }

@@ -1,516 +1,255 @@
+//! Outgoing connections: one TLS session to a paired computer and the requests it carries.
+
 use crate::error::{Result, WireLinkError};
-use crate::network::discovery::PeerInfo;
 use crate::network::interface::peer_socket_addr;
-use crate::config::DuplicatePolicy;
-use crate::protocol::frames::{
-    read_json_frame, write_json_frame, BatchInfo, ControlAction, ControlTarget, RemoteEntry, RequestFrame,
-    ResponseFrame,
-};
-use crate::security::path_guard::{resolve_safe_path, sanitize_component};
+use crate::protocol::frames::*;
 use crate::security::tls::DeviceIdentity;
-use crate::transfer::hasher::{check_free_space, part_path_for, resolve_duplicate};
-use crate::transfer::manager::{TransferDirection, TransferJob, TransferManager, TransferStatus};
-use crate::transfer::pipeline::{hash_prefix_async, recv_file, send_file};
+use crate::transfer::files::{still_the_same, FileMeta};
+use crate::transfer::pipeline::{guarded, hash_prefix_async, recv_file, send_file};
 use rustls::pki_types::ServerName;
-use std::fs;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::Duration;
 use tokio::net::TcpStream;
+use tokio_rustls::client::TlsStream;
 use tokio_rustls::TlsConnector;
-use uuid::Uuid;
 
-async fn connect_pinned(peer: &PeerInfo) -> Result<tokio_rustls::client::TlsStream<TcpStream>> {
-    if !peer.trusted {
-        return Err(WireLinkError::UntrustedPeer(peer.device_name.clone()));
-    }
-    let client_cfg = DeviceIdentity::build_pinned_client_config(&peer.fingerprint_sha256)?;
-    let connector = TlsConnector::from(client_cfg);
-    let addr = peer_socket_addr(&peer.ip, peer.port)?;
-    let tcp = tokio::time::timeout(std::time::Duration::from_secs(8), TcpStream::connect(addr))
+const CONNECT_LIMIT: Duration = Duration::from_secs(8);
+const REPLY_LIMIT: Duration = Duration::from_secs(30);
+/// Long enough for the other side's question plus other questions in front of it.
+const ANSWER_LIMIT: Duration = Duration::from_secs(10 * 60);
+/// The receiver may need to flush a huge file to a slow drive before it answers.
+const FINISH_LIMIT: Duration = Duration::from_secs(10 * 60);
+
+/// Where a paired computer is right now, and the certificate it must show.
+#[derive(Debug, Clone)]
+pub struct Target {
+    pub device_id: String,
+    pub name: String,
+    pub ip: String,
+    pub port: u16,
+    pub fingerprint: String,
+    pub proto: u32,
+}
+
+pub async fn open_tls(ip: &str, port: u16, name: &str, cfg: Arc<rustls::ClientConfig>) -> Result<TlsStream<TcpStream>> {
+    let addr = peer_socket_addr(ip, port).map_err(|_| WireLinkError::PeerNotFound(name.into()))?;
+    let tcp = tokio::time::timeout(CONNECT_LIMIT, TcpStream::connect(addr))
         .await
-        .map_err(|_| {
-            WireLinkError::Protocol(format!(
-                "Could not reach {} on {addr} within 8 s. Check the cable and that WireLink is running there.",
-                peer.device_name
-            ))
-        })??;
-    let _ = tcp.set_nodelay(true);
+        .map_err(|_| WireLinkError::Link(format!("{name} did not answer.")))?
+        .map_err(WireLinkError::net)?;
     crate::protocol::tune_socket(&tcp);
-    let server_name = ServerName::try_from("wirelink.local".to_string())
-        .map_err(|e| WireLinkError::Tls(e.to_string()))?;
-    let tls = connector
-        .connect(server_name, tcp)
+    let host = ServerName::try_from("wirelink.local").map_err(|e| WireLinkError::Tls(e.to_string()))?;
+    tokio::time::timeout(CONNECT_LIMIT, TlsConnector::from(cfg).connect(host, tcp))
         .await
-        .map_err(|e| WireLinkError::Tls(e.to_string()))?;
-    Ok(tls)
+        .map_err(|_| WireLinkError::Link(format!("{name} did not answer.")))?
+        .map_err(WireLinkError::net)
 }
 
-pub async fn browse_remote(peer: &PeerInfo, relative_path: &str) -> Result<Vec<RemoteEntry>> {
-    let mut stream = connect_pinned(peer).await?;
-    write_json_frame(
-        &mut stream,
-        &RequestFrame::BrowseDir {
-            relative_path: relative_path.to_string(),
-        },
-    )
-    .await?;
-    match read_json_frame::<_, ResponseFrame>(&mut stream).await? {
-        ResponseFrame::DirListing { entries } => Ok(entries),
-        ResponseFrame::Error { message } => Err(WireLinkError::Protocol(message)),
-        other => Err(WireLinkError::Protocol(format!("Unexpected response: {other:?}"))),
+pub struct Conn {
+    tls: TlsStream<TcpStream>,
+    pub proto: u32,
+    /// Requests already served; a reused connection may have been closed by the other side.
+    pub used: u32,
+}
+
+/// How one file of a send ended.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Pushed {
+    Done,
+    Skipped,
+    NoAnswer,
+}
+
+pub struct PushRequest<'a> {
+    pub path: &'a Path,
+    pub rel: &'a str,
+    pub file_id: &'a str,
+    pub size: u64,
+    pub meta: FileMeta,
+    pub batch: BatchInfo,
+}
+
+pub struct PullStart {
+    pub total: u64,
+    pub start: u64,
+    pub meta: FileMeta,
+}
+
+fn unexpected(r: ResponseFrame) -> WireLinkError {
+    match r {
+        ResponseFrame::Error { message } => WireLinkError::Protocol(message),
+        ResponseFrame::Declined => WireLinkError::Declined("Declined on the other computer.".into()),
+        ResponseFrame::Stopped { cancel } => WireLinkError::StoppedByPeer { cancel },
+        _ => WireLinkError::Protocol("The other computer sent an unexpected answer.".into()),
     }
 }
 
-/// Send a text message / clipboard contents. The other PC's user is asked to accept it.
-pub async fn send_text_remote(peer: &PeerInfo, text: &str) -> Result<()> {
-    if text.is_empty() {
-        return Err(WireLinkError::Protocol("There is no text to send".into()));
+impl Conn {
+    pub async fn open(me: &DeviceIdentity, t: &Target) -> Result<Self> {
+        let cfg = DeviceIdentity::build_client_config_with(me, &t.fingerprint)?;
+        Ok(Self { tls: open_tls(&t.ip, t.port, &t.name, cfg).await?, proto: t.proto, used: 0 })
     }
-    if text.len() > crate::protocol::frames::MAX_TEXT_BYTES {
-        return Err(WireLinkError::Protocol("That text is too large (limit 1 MB)".into()));
-    }
-    let mut stream = connect_pinned(peer).await?;
-    write_json_frame(&mut stream, &RequestFrame::SendText { text: text.to_string() }).await?;
-    match read_json_frame::<_, ResponseFrame>(&mut stream).await? {
-        ResponseFrame::Ok { .. } => Ok(()),
-        ResponseFrame::Declined => Err(WireLinkError::Declined(format!("{} declined the message", peer.device_name))),
-        ResponseFrame::Error { message } => Err(WireLinkError::Protocol(message)),
-        other => Err(WireLinkError::Protocol(format!("Unexpected response: {other:?}"))),
-    }
-}
 
-/// Tell the other PC to pause, cancel or resume a transfer. `transfer_id` is the sender's job id.
-pub async fn send_control(
-    peer: &PeerInfo,
-    transfer_id: &str,
-    target: ControlTarget,
-    action: ControlAction,
-) -> Result<()> {
-    let mut stream = connect_pinned(peer).await?;
-    write_json_frame(
-        &mut stream,
-        &RequestFrame::Control { transfer_id: transfer_id.to_string(), target, action },
-    )
-    .await?;
-    match read_json_frame::<_, ResponseFrame>(&mut stream).await? {
-        ResponseFrame::Ok { .. } => Ok(()),
-        ResponseFrame::Error { message } => Err(WireLinkError::Protocol(message)),
-        other => Err(WireLinkError::Protocol(format!("Unexpected response: {other:?}"))),
+    async fn reply(&mut self, limit: Duration, stop: &impl Fn() -> bool) -> Result<ResponseFrame> {
+        guarded(read_json_frame(&mut self.tls, MAX_RESPONSE), stop, limit).await
     }
-}
 
-pub async fn mkdir_remote(peer: &PeerInfo, relative_path: &str) -> Result<()> {
-    let mut stream = connect_pinned(peer).await?;
-    write_json_frame(
-        &mut stream,
-        &RequestFrame::Mkdir {
-            relative_path: relative_path.to_string(),
-        },
-    )
-    .await?;
-    match read_json_frame::<_, ResponseFrame>(&mut stream).await? {
-        ResponseFrame::Ok { .. } => Ok(()),
-        ResponseFrame::Error { message } => Err(WireLinkError::Protocol(message)),
-        other => Err(WireLinkError::Protocol(format!("Unexpected response: {other:?}"))),
+    async fn ask(&mut self, req: &RequestFrame, limit: Duration) -> Result<ResponseFrame> {
+        self.used += 1;
+        write_json_frame(&mut self.tls, req).await?;
+        self.reply(limit, &|| false).await
     }
-}
 
-/// Create a Queued send job so it shows up in the list before any network work starts.
-pub fn new_send_job(peer_name: &str, local_path: &Path, remote_subdir: &str) -> Result<TransferJob> {
-    let file_name = local_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| WireLinkError::Protocol("Invalid local file name".into()))?;
-    let safe_name = sanitize_component(file_name);
-    let relative_path = if remote_subdir.trim().is_empty() {
-        safe_name.clone()
-    } else {
-        format!("{}/{}", remote_subdir.trim_end_matches('/'), safe_name)
-    };
-    Ok(TransferJob {
-        id: Uuid::new_v4().to_string(),
-        direction: TransferDirection::Send,
-        peer_name: peer_name.to_string(),
-        file_name: safe_name,
-        relative_path,
-        total_bytes: fs::metadata(local_path)?.len(),
-        transferred_bytes: 0,
-        speed_bytes_per_sec: 0,
-        blake3_hex: None,
-        status: TransferStatus::Queued,
-        error: None,
-        resumed_from_byte: 0,
-        saved_path: None,
-        can_resume: true,
-        remote_id: None,
-    })
-}
-
-/// Send one file for an existing (queued) job. Any failure is recorded on the job.
-pub async fn push_file(
-    peer: PeerInfo,
-    local_path: &Path,
-    job_id: &str,
-    transfers: TransferManager,
-    on_transfers: Arc<dyn Fn(Vec<TransferJob>) + Send + Sync>,
-    batch: Option<BatchInfo>,
-) -> Result<TransferJob> {
-    let result = push_file_inner(&peer, local_path, job_id, &transfers, &on_transfers, batch).await;
-    if let Err(e) = &result {
-        let already_final = transfers
-            .get(job_id)
-            .map(|j| j.status.is_finished() || j.status == TransferStatus::Paused)
-            .unwrap_or(true);
-        if !already_final {
-            transfers.mark_failed(job_id, e.to_string());
+    async fn ask_ok(&mut self, req: &RequestFrame, limit: Duration) -> Result<()> {
+        match self.ask(req, limit).await? {
+            ResponseFrame::Ok { .. } => Ok(()),
+            other => Err(unexpected(other)),
         }
-        on_transfers(transfers.list());
-    }
-    result
-}
-
-async fn push_file_inner(
-    peer: &PeerInfo,
-    local_path: &Path,
-    job_id: &str,
-    transfers: &TransferManager,
-    on_transfers: &Arc<dyn Fn(Vec<TransferJob>) + Send + Sync>,
-    batch: Option<BatchInfo>,
-) -> Result<TransferJob> {
-    let initial = transfers
-        .get(job_id)
-        .ok_or_else(|| WireLinkError::Protocol("Transfer job vanished".into()))?;
-    let relative_path = initial.relative_path.clone();
-    let total_bytes = initial.total_bytes;
-    let job_id = job_id.to_string();
-    transfers.set_status(&job_id, TransferStatus::Transferring);
-    on_transfers(transfers.list());
-
-    let mut stream = connect_pinned(peer).await?;
-    write_json_frame(
-        &mut stream,
-        &RequestFrame::PushFileInit {
-            relative_path,
-            total_bytes,
-            batch,
-            transfer_id: Some(job_id.clone()),
-        },
-    )
-    .await?;
-
-    // The other PC may be waiting for its user to accept; keep the Cancel button working meanwhile.
-    transfers.set_status(&job_id, TransferStatus::AwaitingApproval);
-    on_transfers(transfers.list());
-    let reply = {
-        let fut = read_json_frame::<_, ResponseFrame>(&mut stream);
-        tokio::pin!(fut);
-        loop {
-            tokio::select! {
-                r = &mut fut => break r,
-                _ = tokio::time::sleep(std::time::Duration::from_millis(400)) => {
-                    if transfers.is_stopped(&job_id) {
-                        on_transfers(transfers.list());
-                        return Err(WireLinkError::Cancelled);
-                    }
-                }
-            }
-        }
-    };
-    let resume_offset = match reply? {
-        ResponseFrame::PushReady { resume_offset } => resume_offset,
-        ResponseFrame::Declined => {
-            let msg = format!("{} declined the transfer", peer.device_name);
-            transfers.mark_declined(&job_id, msg.clone());
-            on_transfers(transfers.list());
-            return Err(WireLinkError::Declined(msg));
-        }
-        ResponseFrame::Skipped => {
-            transfers.mark_skipped(&job_id, format!("Already on {}; skipped", peer.device_name));
-            on_transfers(transfers.list());
-            return Ok(transfers
-                .list()
-                .into_iter()
-                .find(|j| j.id == job_id)
-                .unwrap_or(initial));
-        }
-        ResponseFrame::Error { message } => {
-            transfers.mark_failed(&job_id, message.clone());
-            on_transfers(transfers.list());
-            return Err(WireLinkError::Protocol(message));
-        }
-        other => return Err(WireLinkError::Protocol(format!("Unexpected response: {other:?}"))),
-    };
-    transfers.set_status(&job_id, TransferStatus::Transferring);
-
-    // Only a resumed upload needs a hash up front (of the part the peer already has).
-    let hasher = if resume_offset > 0 {
-        transfers.update_progress(&job_id, resume_offset, 0, TransferStatus::Hashing);
-        on_transfers(transfers.list());
-        hash_prefix_async(local_path.to_path_buf(), resume_offset).await?
-    } else {
-        blake3::Hasher::new()
-    };
-
-    let started = Instant::now();
-    let blake3_hex = send_file(
-        &mut stream,
-        local_path,
-        resume_offset,
-        total_bytes,
-        hasher,
-        |sent| {
-            let elapsed = started.elapsed().as_secs_f64().max(0.05);
-            let speed = ((sent - resume_offset) as f64 / elapsed) as u64;
-            transfers.update_progress(&job_id, sent, speed, TransferStatus::Transferring);
-            on_transfers(transfers.list());
-        },
-        || transfers.is_stopped(&job_id),
-    )
-    .await?;
-
-    transfers.update_progress(&job_id, total_bytes, 0, TransferStatus::Verifying);
-    on_transfers(transfers.list());
-    write_json_frame(&mut stream, &RequestFrame::PushDone { blake3_hex: blake3_hex.clone() }).await?;
-
-    match read_json_frame::<_, ResponseFrame>(&mut stream).await? {
-        ResponseFrame::Ok { .. } => {
-            transfers.mark_done(&job_id, blake3_hex);
-            on_transfers(transfers.list());
-        }
-        ResponseFrame::Error { message } => {
-            transfers.mark_failed(&job_id, message.clone());
-            on_transfers(transfers.list());
-            return Err(WireLinkError::Protocol(message));
-        }
-        other => return Err(WireLinkError::Protocol(format!("Unexpected response: {other:?}"))),
     }
 
-    Ok(transfers
-        .list()
-        .into_iter()
-        .find(|j| j.id == job_id)
-        .unwrap_or(initial))
-}
-
-/// Download one file. With `reuse`, that existing job (a paused or failed card) is continued in
-/// place instead of a new card being created.
-pub async fn pull_file(
-    peer: PeerInfo,
-    remote_relative_path: &str,
-    download_dir: &Path,
-    policy: DuplicatePolicy,
-    transfers: TransferManager,
-    on_transfers: Arc<dyn Fn(Vec<TransferJob>) + Send + Sync>,
-    reuse: Option<String>,
-) -> Result<TransferJob> {
-    let result = pull_file_inner(
-        peer,
-        remote_relative_path,
-        download_dir,
-        policy,
-        &transfers,
-        &on_transfers,
-        reuse.as_deref(),
-    )
-    .await;
-    if let (Err(e), Some(id)) = (&result, reuse.as_deref()) {
-        let open = transfers
-            .get(id)
-            .map(|j| !j.status.is_finished() && j.status != TransferStatus::Paused)
-            .unwrap_or(false);
-        if open {
-            transfers.mark_failed(id, e.to_string());
+    /// The other computer's current name and system, over the authenticated connection.
+    pub async fn ping(&mut self) -> Result<(String, String)> {
+        match self.ask(&RequestFrame::Ping, REPLY_LIMIT).await? {
+            ResponseFrame::Pong { device_name, os, .. } => Ok((device_name, os)),
+            other => Err(unexpected(other)),
         }
-        on_transfers(transfers.list());
     }
-    result
-}
 
-async fn pull_file_inner(
-    peer: PeerInfo,
-    remote_relative_path: &str,
-    download_dir: &Path,
-    policy: DuplicatePolicy,
-    transfers: &TransferManager,
-    on_transfers: &Arc<dyn Fn(Vec<TransferJob>) + Send + Sync>,
-    reuse: Option<&str>,
-) -> Result<TransferJob> {
-    let final_path = resolve_safe_path(download_dir, remote_relative_path)?;
-    if let Some(parent) = final_path.parent() {
-        fs::create_dir_all(parent)?;
+    pub async fn browse(&mut self, path: &str) -> Result<Vec<RemoteEntry>> {
+        match self.ask(&RequestFrame::BrowseDir { relative_path: path.into() }, REPLY_LIMIT * 4).await? {
+            ResponseFrame::DirListing { entries } => Ok(entries),
+            other => Err(unexpected(other)),
+        }
     }
-    let part_path = part_path_for(&final_path);
-    if !part_path.exists() && resolve_duplicate(&final_path, policy).is_none() {
-        let name = final_path
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_default();
-        let skip_id = match reuse {
-            Some(id) => id.to_string(),
-            None => {
-                let job = TransferJob {
-                    id: Uuid::new_v4().to_string(),
-                    direction: TransferDirection::Receive,
-                    peer_name: peer.device_name.clone(),
-                    file_name: name,
-                    relative_path: remote_relative_path.to_string(),
-                    total_bytes: 0,
-                    transferred_bytes: 0,
-                    speed_bytes_per_sec: 0,
-                    blake3_hex: None,
-                    status: TransferStatus::Queued,
-                    error: None,
-                    resumed_from_byte: 0,
-                    saved_path: None,
-                    can_resume: true,
-                    remote_id: None,
-                };
-                let id = job.id.clone();
-                transfers.upsert(job);
-                id
-            }
+
+    pub async fn mkdir(&mut self, path: &str) -> Result<()> {
+        self.ask_ok(&RequestFrame::Mkdir { relative_path: path.into() }, REPLY_LIMIT).await
+    }
+
+    pub async fn send_text(&mut self, text: &str) -> Result<()> {
+        self.ask_ok(&RequestFrame::SendText { text: text.into() }, ANSWER_LIMIT).await
+    }
+
+    pub async fn control(&mut self, transfer_id: &str, target: ControlTarget, action: ControlAction) -> Result<()> {
+        self.ask_ok(&RequestFrame::Control { transfer_id: transfer_id.into(), target, action }, REPLY_LIMIT).await
+    }
+
+    pub async fn batch_done(&mut self, batch_id: &str, missing: u32) -> Result<()> {
+        self.ask_ok(&RequestFrame::BatchDone { batch_id: batch_id.into(), missing: Some(missing) }, REPLY_LIMIT).await
+    }
+
+    /// `asking` is called when the answer takes a moment, i.e. the other user is being asked.
+    async fn answer(&mut self, stop: &impl Fn() -> bool, asking: impl Fn()) -> Result<ResponseFrame> {
+        let read = read_json_frame(&mut self.tls, MAX_RESPONSE);
+        tokio::pin!(read);
+        tokio::select! {
+            r = &mut read => return r,
+            _ = tokio::time::sleep(Duration::from_millis(700)) => asking(),
+        }
+        guarded(read, stop, ANSWER_LIMIT).await
+    }
+
+    pub async fn push_dir(&mut self, rel: &str, file_id: &str, batch: BatchInfo, stop: &impl Fn() -> bool, asking: impl Fn()) -> Result<Pushed> {
+        self.used += 1;
+        let req = RequestFrame::PushDir { relative_path: rel.into(), batch, transfer_id: file_id.into() };
+        write_json_frame(&mut self.tls, &req).await?;
+        match self.answer(stop, asking).await? {
+            ResponseFrame::Ok { .. } | ResponseFrame::AlreadyHere => Ok(Pushed::Done),
+            ResponseFrame::NoAnswer => Ok(Pushed::NoAnswer),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    pub async fn push(&mut self, r: PushRequest<'_>, mut progress: impl FnMut(u64, bool), stop: &impl Fn() -> bool, asking: impl Fn()) -> Result<Pushed> {
+        self.used += 1;
+        let req = RequestFrame::PushFileInit {
+            relative_path: r.rel.into(),
+            total_bytes: r.size,
+            batch: Some(r.batch),
+            transfer_id: Some(r.file_id.into()),
+            modified_ms: r.meta.modified_ms,
+            unix_mode: r.meta.unix_mode,
+            proto: crate::protocol::PROTO_VERSION,
         };
-        transfers.mark_skipped(&skip_id, "Already exists here; skipped".into());
-        on_transfers(transfers.list());
-        return transfers
-            .get(&skip_id)
-            .ok_or_else(|| WireLinkError::Protocol("Transfer job vanished".into()));
-    }
-    let offset = if part_path.exists() {
-        fs::metadata(&part_path)?.len()
-    } else {
-        0
-    };
+        write_json_frame(&mut self.tls, &req).await?;
+        let offset = match self.answer(stop, asking).await? {
+            ResponseFrame::PushReady { resume_offset } => resume_offset,
+            ResponseFrame::AlreadyHere => return Ok(Pushed::Done),
+            ResponseFrame::Skipped => return Ok(Pushed::Skipped),
+            ResponseFrame::NoAnswer => return Ok(Pushed::NoAnswer),
+            other => return Err(unexpected(other)),
+        };
+        if offset > r.size {
+            return Err(WireLinkError::Protocol("The other computer sent an unexpected answer.".into()));
+        }
+        // The question may have been open for minutes.
+        still_the_same(r.path, r.size, r.meta.modified_ms)?;
+        progress(offset, false);
+        let hasher = hash_prefix_async(r.path.to_path_buf(), offset, stop).await?;
 
-    let mut stream = connect_pinned(&peer).await?;
-    write_json_frame(
-        &mut stream,
-        &RequestFrame::PullFile {
-            relative_path: remote_relative_path.to_string(),
+        // Listen while sending, so a full disk or a pause over there stops the stream at once.
+        let (mut rd, mut wr) = tokio::io::split(&mut self.tls);
+        let early = read_json_frame::<_, ResponseFrame>(&mut rd, MAX_RESPONSE);
+        tokio::pin!(early);
+        let sent = async {
+            let hex = send_file(&mut wr, r.path, offset, r.size, hasher, |n| progress(n, true), stop).await?;
+            still_the_same(r.path, r.size, r.meta.modified_ms)?;
+            write_json_frame(&mut wr, &RequestFrame::PushDone { blake3_hex: hex }).await
+        };
+        let reply = tokio::select! {
+            biased;
+            e = &mut early => e?,
+            s = sent => match s {
+                Ok(()) => guarded(early, stop, FINISH_LIMIT).await?,
+                // A reason that is already on its way explains more than "connection lost".
+                Err(e) if e.is_link() => match tokio::time::timeout(Duration::from_secs(1), early).await {
+                    Ok(Ok(frame)) => frame,
+                    _ => return Err(e),
+                },
+                Err(e) => return Err(e),
+            },
+        };
+        match reply {
+            ResponseFrame::Ok { .. } => Ok(Pushed::Done),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    pub async fn pull_start(&mut self, path: &str, offset: u64, batch: BatchInfo, file_id: &str, stop: &impl Fn() -> bool) -> Result<PullStart> {
+        self.used += 1;
+        let req = RequestFrame::PullFile {
+            relative_path: path.into(),
             offset,
-        },
-    )
-    .await?;
-
-    let (file_name, total_bytes, start_offset) =
-        match read_json_frame::<_, ResponseFrame>(&mut stream).await? {
-            ResponseFrame::PullReady {
-                file_name,
-                total_bytes,
-                start_offset,
-            } => (file_name, total_bytes, start_offset),
-            ResponseFrame::Error { message } => return Err(WireLinkError::Protocol(message)),
-            other => return Err(WireLinkError::Protocol(format!("Unexpected response: {other:?}"))),
+            batch: Some(batch),
+            transfer_id: Some(file_id.into()),
         };
-
-    check_free_space(download_dir, total_bytes.saturating_sub(start_offset))?;
-
-    let (job_id, initial, _run) = match reuse {
-        Some(id) => {
-            transfers.begin_receive(id, file_name, total_bytes, start_offset);
-            let job = transfers
-                .get(id)
-                .ok_or_else(|| WireLinkError::Protocol("Transfer job vanished".into()))?;
-            (id.to_string(), job, None)
+        write_json_frame(&mut self.tls, &req).await?;
+        match self.reply(REPLY_LIMIT, stop).await? {
+            ResponseFrame::PullReady { total_bytes, start_offset, modified_ms, unix_mode, .. } if start_offset <= total_bytes => {
+                Ok(PullStart { total: total_bytes, start: start_offset, meta: FileMeta { modified_ms, unix_mode } })
+            }
+            other => Err(unexpected(other)),
         }
-        None => {
-            let id = Uuid::new_v4().to_string();
-            let job = TransferJob {
-                id: id.clone(),
-                direction: TransferDirection::Receive,
-                peer_name: peer.device_name.clone(),
-                file_name,
-                relative_path: remote_relative_path.to_string(),
-                total_bytes,
-                transferred_bytes: start_offset,
-                speed_bytes_per_sec: 0,
-                blake3_hex: None,
-                status: TransferStatus::Transferring,
-                error: None,
-                resumed_from_byte: start_offset,
-                saved_path: None,
-                can_resume: true,
-                remote_id: None,
-            };
-            transfers.upsert(job.clone());
-            let guard = transfers.force_begin(&id);
-            (id, job, Some(guard))
-        }
-    };
-    on_transfers(transfers.list());
-
-    // Hash the part we already have (resume only); everything else is hashed as it arrives.
-    let hasher = if start_offset > 0 {
-        transfers.update_progress(&job_id, start_offset, 0, TransferStatus::Hashing);
-        on_transfers(transfers.list());
-        hash_prefix_async(part_path.clone(), start_offset).await?
-    } else {
-        blake3::Hasher::new()
-    };
-
-    let started = Instant::now();
-    let received = recv_file(
-        &mut stream,
-        &part_path,
-        start_offset,
-        total_bytes,
-        hasher,
-        |got| {
-            let elapsed = started.elapsed().as_secs_f64().max(0.05);
-            let speed = ((got - start_offset) as f64 / elapsed) as u64;
-            transfers.update_progress(&job_id, got, speed, TransferStatus::Transferring);
-            on_transfers(transfers.list());
-        },
-        || transfers.is_stopped(&job_id),
-    )
-    .await;
-    let actual = match received {
-        Ok(h) => h,
-        Err(e) => {
-            transfers.mark_failed(&job_id, e.to_string());
-            on_transfers(transfers.list());
-            return Err(e);
-        }
-    };
-
-    transfers.update_progress(&job_id, total_bytes, 0, TransferStatus::Verifying);
-    on_transfers(transfers.list());
-
-    // The sender's digest follows the data.
-    let expected_hash = match read_json_frame::<_, ResponseFrame>(&mut stream).await? {
-        ResponseFrame::Ok { blake3_hex: Some(h), .. } => h,
-        ResponseFrame::Error { message } => {
-            transfers.mark_failed(&job_id, message.clone());
-            on_transfers(transfers.list());
-            return Err(WireLinkError::Protocol(message));
-        }
-        other => return Err(WireLinkError::Protocol(format!("Unexpected response: {other:?}"))),
-    };
-    if !actual.eq_ignore_ascii_case(&expected_hash) {
-        // A mismatch after a resume means the source changed; start clean next time.
-        let _ = fs::remove_file(&part_path);
-        let err = WireLinkError::ChecksumMismatch {
-            expected: expected_hash,
-            actual,
-        };
-        transfers.mark_failed(&job_id, err.to_string());
-        on_transfers(transfers.list());
-        return Err(err);
     }
 
-    let target = resolve_duplicate(&final_path, policy).unwrap_or_else(|| final_path.clone());
-    fs::rename(&part_path, &target)?;
-    let saved_name = target
-        .file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_default();
-    transfers.mark_done_at(&job_id, actual, Some((saved_name, target.to_string_lossy().to_string())));
-    on_transfers(transfers.list());
-
-    Ok(transfers
-        .list()
-        .into_iter()
-        .find(|j| j.id == job_id)
-        .unwrap_or(initial))
+    /// Receive the file announced by `pull_start` into `part` and check its digest.
+    pub async fn pull_data(&mut self, part: &Path, s: &PullStart, mut progress: impl FnMut(u64, bool), stop: &impl Fn() -> bool) -> Result<()> {
+        progress(s.start, false);
+        let hasher = hash_prefix_async(part.to_path_buf(), s.start, stop).await?;
+        let actual = recv_file(&mut self.tls, part, s.start, s.total, hasher, |n| progress(n, true), stop).await?;
+        match self.reply(REPLY_LIMIT, stop).await? {
+            ResponseFrame::Ok { blake3_hex: Some(h), .. } if h.eq_ignore_ascii_case(&actual) => Ok(()),
+            ResponseFrame::Ok { .. } => {
+                let _ = std::fs::remove_file(part);
+                Err(WireLinkError::ChecksumMismatch)
+            }
+            // Sent instead of the digest when the file was saved again during the copy.
+            ResponseFrame::Error { .. } => {
+                let _ = std::fs::remove_file(part);
+                Err(WireLinkError::Changed)
+            }
+            other => Err(unexpected(other)),
+        }
+    }
 }
