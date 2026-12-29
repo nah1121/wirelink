@@ -316,7 +316,12 @@ async fn either_computer_can_pause_and_either_can_resume_on_the_same_card() {
     a.e.stop(&id, false).await.unwrap();
     assert_eq!((a.view(&id).state, b.view(&rid).state), (BatchState::Paused, BatchState::Paused));
     assert!(b.view(&rid).stopped_by_peer && b.view(&rid).can_resume);
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // The receiver lets go of the file once it notices the pause.
+    let end = Instant::now() + Duration::from_secs(10);
+    while b.parts() == 0 {
+        assert!(Instant::now() < end, "the partial file is kept and let go");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     let have = b.view(&rid).done_bytes;
     assert!(have > 0 && b.parts() == 1, "the partial file is kept: {have} bytes, {} files", b.parts());
     b.e.resume(&rid).await.unwrap();
@@ -752,6 +757,7 @@ async fn files_from_the_previous_release_are_still_received() {
             );
             s.write_u32(raw.len() as u32).await.unwrap();
             s.write_all(raw.as_bytes()).await.unwrap();
+            s.flush().await.unwrap();
             let r: ResponseFrame = read_json_frame(&mut s, MAX_RESPONSE).await.unwrap();
             if !matches!(r, ResponseFrame::PushReady { resume_offset: 0, .. }) {
                 return format!("{r:?}");
@@ -936,6 +942,7 @@ async fn carrying_on_after_a_start_respects_a_pause_on_the_other_computer() {
     let f = a.file("big.bin", &noise(6_000_000));
     let id = a.e.send(&b.id(), vec![f], String::new(), None).unwrap();
     b.wait_card(|v| v.done_bytes > 500_000).await;
+    ab.hold();
     a.e.store.persist(true);
     ab.up.store(false, Ordering::Relaxed); // off
     let store = Store::new(None, Some(a.dir.join("transfers")));
