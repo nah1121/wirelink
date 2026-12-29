@@ -33,26 +33,29 @@ struct Cable {
     silent: Arc<AtomicBool>,
     /// Connections opened so far.
     opened: Arc<AtomicU64>,
+    /// How many of those, counted from the first, only crawl.
+    held: Arc<AtomicU64>,
 }
 
 impl Cable {
     async fn to(port: u16) -> Self {
         let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let c = Cable { port: l.local_addr().unwrap().port(), up: Arc::new(AtomicBool::new(true)), drag: Default::default(), silent: Default::default(), opened: Default::default() };
-        let (up, drag, silent, opened) = (c.up.clone(), c.drag.clone(), c.silent.clone(), c.opened.clone());
+        let c = Cable { port: l.local_addr().unwrap().port(), up: Arc::new(AtomicBool::new(true)), drag: Default::default(), silent: Default::default(), opened: Default::default(), held: Default::default() };
+        let (up, drag, silent, opened, held) = (c.up.clone(), c.drag.clone(), c.silent.clone(), c.opened.clone(), c.held.clone());
         tokio::spawn(async move {
             loop {
                 let Ok((a, _)) = l.accept().await else { return };
-                opened.fetch_add(1, Ordering::Relaxed);
+                let nr = opened.fetch_add(1, Ordering::Relaxed);
                 if !up.load(Ordering::Relaxed) {
                     continue;
                 }
-                let (up, drag, silent) = (up.clone(), drag.clone(), silent.clone());
+                let (up, drag, silent, held) = (up.clone(), drag.clone(), silent.clone(), held.clone());
                 tokio::spawn(async move {
                     let Ok(b) = TcpStream::connect(("127.0.0.1", port)).await else { return };
                     let ((mut ar, mut aw), (mut br, mut bw)) = (a.into_split(), b.into_split());
                     let cut = async { while up.load(Ordering::Relaxed) { tokio::time::sleep(Duration::from_millis(5)).await } };
-                    let both = async { tokio::join!(copy(&mut ar, &mut bw, &drag), copy(&mut br, &mut aw, &drag)) };
+                    let ms = || if nr < held.load(Ordering::Relaxed) { 250 } else { drag.load(Ordering::Relaxed) };
+                    let both = async { tokio::join!(copy(&mut ar, &mut bw, ms), copy(&mut br, &mut aw, ms)) };
                     tokio::select! { _ = cut => {}, _ = both => {} }
                     if silent.load(Ordering::Relaxed) {
                         drop((ar, aw));
@@ -63,15 +66,21 @@ impl Cable {
         });
         c
     }
+
+    /// Let the connections that are open now only crawl, so that what they carry cannot finish before
+    /// a pause or cancel arrives, however busy this machine is. New connections are not affected.
+    fn hold(&self) {
+        self.held.store(self.opened.load(Ordering::Relaxed), Ordering::Relaxed);
+    }
 }
 
-async fn copy(r: &mut (impl AsyncReadExt + Unpin), w: &mut (impl AsyncWriteExt + Unpin), drag: &AtomicU64) {
+async fn copy(r: &mut (impl AsyncReadExt + Unpin), w: &mut (impl AsyncWriteExt + Unpin), delay: impl Fn() -> u64) {
     let mut buf = vec![0u8; 64 * 1024];
     while let Ok(n) = r.read(&mut buf).await {
         if n == 0 || w.write_all(&buf[..n]).await.is_err() {
             break;
         }
-        let ms = drag.load(Ordering::Relaxed);
+        let ms = delay();
         if ms > 0 {
             tokio::time::sleep(Duration::from_millis(ms)).await;
         }
@@ -301,6 +310,7 @@ async fn either_computer_can_pause_and_either_can_resume_on_the_same_card() {
     a.wait(&id, |v| v.done_bytes > 1_000_000).await;
     let rid = b.only().id;
     b.wait(&rid, |v| v.done_bytes > 1_000_000).await;
+    ab.hold();
 
     // Paused by the sender, resumed by the receiver.
     a.e.stop(&id, false).await.unwrap();
@@ -314,6 +324,7 @@ async fn either_computer_can_pause_and_either_can_resume_on_the_same_card() {
 
     // Paused by the receiver, resumed by the sender.
     b.wait(&rid, |v| v.state == BatchState::Active).await;
+    ab.hold();
     b.e.stop(&rid, false).await.unwrap();
     a.state(&id, BatchState::Paused).await;
     assert!(a.view(&id).stopped_by_peer);
@@ -334,6 +345,7 @@ async fn cancelling_from_either_side_removes_the_partial_file() {
         let f = a.file("big.bin", &noise(12_000_000));
         let id = a.e.send(&b.id(), vec![f], String::new(), None).unwrap();
         a.wait(&id, |v| v.done_bytes > 500_000).await;
+        ab.hold();
         let rid = b.only().id;
         if by_receiver {
             b.e.stop(&rid, true).await.unwrap();
@@ -430,6 +442,7 @@ async fn folders_can_be_downloaded_paused_from_the_other_side_and_resumed() {
     ab.drag.store(5, Ordering::Relaxed);
     let id = a.e.download(&b.id(), list).unwrap();
     a.wait(&id, |v| v.done_bytes > 1_000_000).await;
+    ab.hold();
     let shown = b.only();
     assert_eq!((shown.direction, shown.peer_name.as_str()), (TransferDirection::Send, "alpha"));
     b.e.stop(&shown.id, false).await.unwrap();
@@ -656,6 +669,7 @@ async fn a_cancelled_send_that_is_retried_ends_complete_on_both_sides() {
     let f = a.file("big.bin", &noise(6_000_000));
     let id = a.e.send(&b.id(), vec![f], String::new(), None).unwrap();
     a.wait(&id, |v| v.done_bytes > 500_000).await;
+    ab.hold();
     let rid = b.only().id;
     a.e.stop(&id, true).await.unwrap();
     b.state(&rid, BatchState::Cancelled).await;
@@ -1065,6 +1079,7 @@ async fn big_files_use_several_connections_both_ways_and_resume() {
     ab.drag.store(4, Ordering::Relaxed);
     let id = a.e.send(&b.id(), vec![f], String::new(), None).unwrap();
     a.wait(&id, |v| v.done_bytes > 9_000_000).await;
+    ab.hold();
     assert_eq!(ab.opened.load(Ordering::Relaxed), 1 + crate::transfer::lanes::EXTRA as u64);
     a.e.stop(&id, false).await.unwrap();
     b.state(&b.only().id, BatchState::Paused).await;
