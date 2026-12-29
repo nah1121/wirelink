@@ -747,6 +747,17 @@ impl Store {
             // Someone else's download: folders and files they skipped never came through here.
             if !b.local && b.direction == TransferDirection::Send {
                 b.file_count = b.files.len() as u32;
+                if undelivered == Some(0) {
+                    // They can say that they have everything before the last file is ticked off here.
+                    for i in 0..b.files.len() {
+                        if b.files[i].state == FileState::Active {
+                            b.edit(i, |f| {
+                                f.state = FileState::Done;
+                                f.done_bytes = f.size;
+                            });
+                        }
+                    }
+                }
             }
             let missing = (b.file_count.max(b.files.len() as u32)).saturating_sub(b.settled());
             let state = if missing == 0 && b.problems.is_empty() {
@@ -1251,6 +1262,26 @@ mod tests {
         s.finish(&id, Some(0));
         let v = &s.views()[0];
         assert_eq!((v.state, v.file_count, v.total_bytes), (BatchState::Completed, 1, 10));
+    }
+
+    /// Their "I have everything" can overtake the last file, which is ticked off here a moment later.
+    #[test]
+    fn a_download_from_here_is_complete_when_the_other_side_says_so() {
+        for (missing, state) in [(0, BatchState::Completed), (1, BatchState::Partial)] {
+            let s = Store::default();
+            let i = info(2, 20, 0);
+            let id = s.ensure_remote(&i, TransferDirection::Send, ("p".into(), "fp".into(), "PC".into()));
+            let item = |n: &str| FileItem { id: n.into(), state: FileState::Active, ..FileItem::new(n.into(), "".into(), 10) };
+            drop(s.incoming_file(&id, &i, item("a"), false).unwrap());
+            s.file_done(&id, "a", None);
+            let last = s.incoming_file(&id, &i, item("b"), false).unwrap();
+            s.finish(&id, Some(missing));
+            assert_eq!(s.views()[0].state, state);
+            s.file_done(&id, "b", None);
+            drop(last);
+            let v = &s.views()[0];
+            assert_eq!((v.state, v.files_done, v.done_bytes), (state, 2, 20));
+        }
     }
 
     #[test]
