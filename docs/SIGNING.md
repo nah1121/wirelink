@@ -83,6 +83,8 @@ You need a paid Apple Developer Program membership. Create a "Developer ID Appli
 | `APPLE_PASSWORD` | The app-specific password, not the account password |
 | `APPLE_TEAM_ID` | Team ID from the developer account |
 
+Without a certificate the app gets an ad hoc signature (`"signingIdentity": "-"` in `src-tauri/tauri.conf.json`). It costs nothing and does not remove any warning, but in our test a Mac could not connect to other computers with an unsigned app. **Remove that line when you add the secrets above**, so that the certificate is used.
+
 Set all five or none. With all five set, Tauri signs the app and sends it to Apple for notarization, and the workflow checks the result.
 
 To create the base64 text:

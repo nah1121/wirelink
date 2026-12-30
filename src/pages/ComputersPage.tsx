@@ -1,7 +1,7 @@
 import { Laptop } from "lucide-react";
 import { useState } from "react";
 import { api } from "../api";
-import { PeerProblem } from "../components/PeerProblem";
+import { FixedAddress, PeerProblem } from "../components/PeerProblem";
 import { Button, Dialog, Empty, Toggle } from "../components/ui";
 import { cableName, linkSpeed, osName, when } from "../format";
 import { useApp } from "../state";
@@ -16,6 +16,7 @@ export function ComputersPage() {
       <header className="page-head"><h1>Computers</h1></header>
       <section>
         <h2>{wireless ? "Nearby, not paired" : "On the cable, not paired"}</h2>
+        <FixedAddress />
         {strangers.length === 0 ? (
           <Empty title={peers.length > 0 ? "No other computers found" : wireless ? "No computer found" : "No computer found on the cable"}>
             {peers.length > 0 ? "Every computer that is connected is already paired."

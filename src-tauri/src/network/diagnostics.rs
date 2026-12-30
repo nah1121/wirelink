@@ -145,6 +145,7 @@ mod tests {
             kind: CableKind::UsbEthernetAdapter,
             has_default_gateway: gateway,
             is_link_local: true,
+            fixed_address: false,
             mtu: Some(1500),
             speed_hint_mbps: None,
             eligible_for_binding: eligible,

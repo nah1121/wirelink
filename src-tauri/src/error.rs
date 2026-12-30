@@ -74,6 +74,8 @@ impl WireLinkError {
             ConnectionRefused => "WireLink is not running on the other computer.".into(),
             UnexpectedEof | ConnectionReset | ConnectionAborted | BrokenPipe => "The connection was interrupted.".into(),
             TimedOut => "The other computer stopped responding.".into(),
+            // What a Mac says when it does not let the app use the local network.
+            _ if cfg!(target_os = "macos") && e.raw_os_error() == Some(65) => "This Mac could not reach the other computer. Open System Settings > Privacy & Security > Local Network, turn WireLink off and on again, then reopen WireLink.".into(),
             _ => format!("The connection failed: {e}"),
         })
     }

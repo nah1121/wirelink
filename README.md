@@ -23,6 +23,25 @@ Two computers with WireLink installed.
 
 **An ordinary USB-C cable is often not enough.** A charging cable, or a USB-C port without USB4 or Thunderbolt, cannot connect two computers this way. No software can change that. WireLink shows whether it can see a usable connection, but it cannot tell you why a cable is not working. If you are not sure about your ports, use Ethernet.
 
+## How fast it is
+
+The connection sets the speed, not WireLink. These figures are for one large file. "Tried" means between two real computers, here a Windows 11 laptop and a MacBook with an M2 chip.
+
+| Mode | Connection | Speed | Tried yet? |
+| --- | --- | --- | --- |
+| Wired | Network cable at 100 Mb/s | About 10 MB/s | Yes |
+| Wired | Network cable at 1 Gb/s | Up to about 118 MB/s | Not measured yet |
+| Wired | Network cable at 2.5 Gb/s | Up to about 294 MB/s | Not yet |
+| Wired | Network cable at 5 Gb/s | Up to about 590 MB/s | Not yet |
+| Wired | USB4 or Thunderbolt cable | Perhaps 1,000 MB/s or more | Tried between Windows and a Mac, but the two did not connect. Not tried between other systems. |
+| Wireless | 2.4 GHz Wi-Fi | About 10 MB/s | Yes |
+| Wireless | 5 GHz, Mac connected to the hotspot of the Windows laptop | About 80 MB/s | Yes |
+| Wireless | 5 GHz or 6 GHz through a router | Depends on the router | Not yet |
+
+Speeds marked "up to" are calculated from the connection, not measured. Both ends need the faster port or adapter. WireLink shows the speed of each connection on the Computers page: if a network cable shows 100 Mb/s where you expect 1 Gb/s, try another cable or adapter.
+
+Linux builds pass the automated tests but have not been tried between two real computers yet.
+
 ## What it does
 
 - **Pairing in one step.** Start pairing on one computer. Both screens show a 6-digit code. If the codes match, confirm, and the computers remember each other.
@@ -75,10 +94,12 @@ WireLink has not had an independent security audit.
 
 1. Check that WireLink is open on both computers.
 2. Unplug the cable, wait a few seconds and plug it in again. A direct Ethernet connection can take up to a minute to get an address.
-3. Try another cable or port. With USB-C, check that both ports support USB4 or Thunderbolt.
+3. If WireLink says that a network port has a fixed address, press "Set it to automatic", or do that in the network settings of the computer.
+4. On a Mac, open System Settings > Privacy & Security > Local Network and check that WireLink is on. If it is on and the other computer still cannot be reached, turn it off and on and restart the Mac.
+5. Try another cable or port. With USB-C, check that both ports support USB4 or Thunderbolt.
    In Wireless mode, check that both are on the same network, or enter the address of the other computer on the Computers page.
-4. Check that a firewall or VPN on either computer is not blocking WireLink. It uses TCP port 54321 and UDP port 54322.
-5. Open the Computers page. "Cables on this computer" lists the connections WireLink found and why it used or skipped each one.
+6. Check that a firewall or VPN on either computer is not blocking WireLink. It uses TCP port 54321 and UDP port 54322.
+7. Open the Computers page. "Cables on this computer" lists the connections WireLink found and why it used or skipped each one.
 
 ## Known limits
 

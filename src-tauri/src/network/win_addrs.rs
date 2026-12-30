@@ -14,7 +14,7 @@ use windows_sys::Win32::NetworkManagement::IpHelper::{
     GetAdaptersAddresses, GetIfEntry2, GetIpInterfaceEntry, InitializeIpInterfaceEntry,
     GAA_FLAG_INCLUDE_GATEWAYS, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER,
     GAA_FLAG_SKIP_MULTICAST, IP_ADAPTER_ADDRESSES_LH, IP_ADAPTER_DHCP_ENABLED,
-    IP_ADAPTER_IPV4_ENABLED, IP_ADAPTER_IPV6_ENABLED, MIB_IF_ROW2, MIB_IPINTERFACE_ROW,
+    IP_ADAPTER_IPV4_ENABLED, IP_ADAPTER_IPV6_ENABLED, MIB_IF_ROW2, MIB_IPINTERFACE_ROW, SendARP,
 };
 use windows_sys::Win32::NetworkManagement::Ndis::NET_LUID_LH;
 use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6, SOCKADDR_IN, SOCKADDR_IN6};
@@ -83,6 +83,31 @@ pub fn is_ipv4_automatic(name: &str) -> Option<bool> {
     list_adapters().into_iter().find(|a| a.name == name).map(|a| a.ipv4_automatic)
 }
 
+/// Whether something on the cable answers at this IPv4 address. Asks for the hardware address,
+/// which every device has to give, unlike a ping. Takes about 3 seconds if nobody answers.
+/// `None` if Windows could not ask.
+pub fn answers_arp(own: Ipv4Addr, target: Ipv4Addr) -> Option<bool> {
+    const NO_ERROR: u32 = 0;
+    const ERROR_GEN_FAILURE: u32 = 31;
+    const ERROR_BAD_NET_NAME: u32 = 67;
+    let mut mac = [0u32; 2];
+    let mut len = 8u32;
+    // SAFETY: the buffer is 8 bytes and `len` says so. Addresses are in network byte order.
+    let ret = unsafe {
+        SendARP(
+            u32::from_ne_bytes(target.octets()),
+            u32::from_ne_bytes(own.octets()),
+            mac.as_mut_ptr().cast(),
+            &mut len,
+        )
+    };
+    match ret {
+        NO_ERROR => Some(len != 0),
+        ERROR_GEN_FAILURE | ERROR_BAD_NET_NAME => Some(false),
+        _ => None,
+    }
+}
+
 pub fn list_adapters() -> Vec<RawAdapter> {
     let mut out = Vec::new();
     let mut size: u32 = 32 * 1024;
@@ -125,6 +150,7 @@ pub fn list_adapters() -> Vec<RawAdapter> {
                     v4: Vec::new(),
                     v6_link_local: Vec::new(),
                     has_gateway: !a.FirstGatewayAddress.is_null(),
+                    manual_gateways: Vec::new(),
                     mtu: ipv4_mtu(v4_index).or(Some(a.Mtu)),
                     if_type: a.IfType,
                     is_tunnel: a.TunnelType != 0,
@@ -155,6 +181,20 @@ pub fn list_adapters() -> Vec<RawAdapter> {
                         }
                     }
                     u = ua.Next;
+                }
+                if !adapter.ipv4_automatic {
+                    let mut g = a.FirstGatewayAddress;
+                    while !g.is_null() {
+                        let sa = (*g).Address.lpSockaddr;
+                        if sa.is_null() || (*sa).sa_family != AF_INET {
+                            // An IPv6 router announced itself, so it is there.
+                            adapter.manual_gateways.clear();
+                            break;
+                        }
+                        let raw = (*(sa as *const SOCKADDR_IN)).sin_addr.S_un.S_addr;
+                        adapter.manual_gateways.push(Ipv4Addr::from(u32::from_be(raw)));
+                        g = (*g).Next;
+                    }
                 }
                 out.push(adapter);
             }

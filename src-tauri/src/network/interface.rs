@@ -45,6 +45,8 @@ pub fn set_wireless(on: bool) {
         // Waits for a scan that may still be using the old mode, then forgets it.
         let _scanning = SCANNING.lock().unwrap_or_else(|e| e.into_inner());
         *CURRENT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        #[cfg(target_os = "windows")]
+        crate::network::gateway::forget();
     }
 }
 
@@ -67,6 +69,10 @@ pub struct CableInterface {
     pub kind: CableKind,
     pub has_default_gateway: bool,
     pub is_link_local: bool,
+    /// The IPv4 address was typed in, so computers on automatic addresses may not find this one
+    /// (known on Windows only).
+    #[serde(default)]
+    pub fixed_address: bool,
     pub mtu: Option<u32>,
     pub speed_hint_mbps: Option<u32>,
     pub eligible_for_binding: bool,
@@ -262,7 +268,16 @@ fn snapshot(max_age: Duration) -> Arc<Snapshot> {
         return s;
     }
     let taken = Instant::now();
-    let (interfaces, links) = scan_adapters(list_raw_adapters(), is_wireless());
+    let wireless = is_wireless();
+    #[allow(unused_mut)]
+    let mut adapters = list_raw_adapters();
+    // Only wired mode turns a cable away because of a router.
+    #[cfg(target_os = "windows")]
+    if !wireless {
+        adapters.retain(|a| classify_adapter(a).is_some());
+        crate::network::gateway::drop_silent_routers(&mut adapters);
+    }
+    let (interfaces, links) = scan_adapters(adapters, wireless);
     let fresh = Arc::new(Snapshot { taken, interfaces, links });
     *CURRENT.lock().unwrap_or_else(|e| e.into_inner()) = Some(fresh.clone());
     fresh
@@ -339,6 +354,55 @@ fn connection_on_links(links: &[CableLink], local: SocketAddr, peer: SocketAddr)
 /// zone of one. For an accepted connection use [`is_connection_on_cable`], which is stricter.
 pub fn is_peer_on_cable(addr: SocketAddr) -> bool {
     check_links(|links| peer_on_links(links, addr))
+}
+
+/// The adapter and own address to use for reaching this computer. Left to itself, the system
+/// goes by the address alone and takes Wi-Fi or a VPN if that uses the same range as the cable.
+/// `None` if no adapter or more than one leads there: then the system decides.
+fn way_to(links: &[CableLink], peer: SocketAddr) -> Option<(u32, Option<Ipv4Addr>)> {
+    match unmapped(peer) {
+        SocketAddr::V4(p) => {
+            let mut ways = links.iter().filter(|l| l.reaches_v4(*p.ip()));
+            let (link, None) = (ways.next()?, ways.next()) else { return None };
+            let own = link.v4.iter().find(|(ip, mask)| !mask.is_unspecified() && same_subnet_v4(*ip, *p.ip(), *mask));
+            let own = own.or_else(|| link.v4.iter().find(|(ip, _)| is_ipv4_link_local(ip)))?;
+            Some((link.if_index, Some(own.0)))
+        }
+        SocketAddr::V6(p) => links.iter().find(|l| l.if_index == p.scope_id()).map(|l| (l.if_index, None)),
+    }
+}
+
+/// Connect to another computer over the adapter it is on.
+pub async fn connect(peer: SocketAddr) -> std::io::Result<tokio::net::TcpStream> {
+    let find = move || {
+        let snap = snapshot(GATE_MAX_AGE);
+        let (index, own) = way_to(&snap.links, peer)?;
+        let name = snap.interfaces.iter().find(|i| i.if_index == index).map(|i| i.name.clone()).unwrap_or_default();
+        Some((index, name, own))
+    };
+    let way = tokio::task::spawn_blocking(find).await.ok().flatten();
+    let socket = if peer.is_ipv4() { tokio::net::TcpSocket::new_v4()? } else { tokio::net::TcpSocket::new_v6()? };
+    if let Some((_index, _name, own)) = way {
+        // On Linux and Macs the own address does not decide which adapter is used.
+        // Linux before 5.7 does not let a normal user choose; the route decides there.
+        #[cfg(target_os = "linux")]
+        if let Err(e) = socket.bind_device(Some(_name.as_bytes())) {
+            log::info!("Could not choose the adapter {_name}: {e}");
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let (s, index) = (socket2::SockRef::from(&socket), std::num::NonZeroU32::new(_index));
+            if peer.is_ipv4() {
+                s.bind_device_by_index_v4(index)?;
+            } else {
+                s.bind_device_by_index_v6(index)?;
+            }
+        }
+        if let Some(ip) = own {
+            socket.bind((ip, 0).into())?;
+        }
+    }
+    socket.connect(peer).await
 }
 
 /// Whether an accepted connection arrived over a network that others can be on.
@@ -441,6 +505,9 @@ pub struct RawAdapter {
     pub v4: Vec<(Ipv4Addr, Ipv4Addr)>,
     pub v6_link_local: Vec<Ipv6Addr>,
     pub has_gateway: bool,
+    /// Routers typed into the network settings, if that is the only kind this adapter has
+    /// (known on Windows only). They may not be there: see `network::gateway`.
+    pub manual_gateways: Vec<Ipv4Addr>,
     pub mtu: Option<u32>,
     /// IANA interface type. 0 where the OS does not provide it.
     pub if_type: u32,
@@ -605,6 +672,12 @@ fn refine_kind_for_os(name: &str, kind: CableKind) -> Option<CableKind> {
 /// The hardware port name macOS shows for a device, e.g. `USB 10/100/1000 LAN` for `en5`.
 #[cfg(target_os = "macos")]
 fn macos_port_name(device: &str) -> Option<String> {
+    macos_port(device).0
+}
+
+/// The port name, and whether macOS named any ports at all.
+#[cfg(target_os = "macos")]
+fn macos_port(device: &str) -> (Option<String>, bool) {
     static CACHE: Mutex<Option<(Instant, Vec<(String, String)>)>> = Mutex::new(None);
     let find = |ports: &[(String, String)]| {
         ports.iter().find(|(_, d)| d == device).map(|(p, _)| p.clone())
@@ -615,7 +688,7 @@ fn macos_port_name(device: &str) -> Option<String> {
         let found = find(ports);
         // Look again soon if the device is new: it may be an adapter that was just plugged in.
         if (found.is_some() && age < Duration::from_secs(60)) || age < Duration::from_secs(5) {
-            return found;
+            return (found, !ports.is_empty());
         }
     }
     let ports = quiet_command("/usr/sbin/networksetup")
@@ -623,18 +696,21 @@ fn macos_port_name(device: &str) -> Option<String> {
         .output()
         .map(|o| parse_macos_hardware_ports(&String::from_utf8_lossy(&o.stdout)))
         .unwrap_or_default();
-    let found = find(&ports);
+    let found = (find(&ports), !ports.is_empty());
     *guard = Some((Instant::now(), ports));
     found
 }
 
 #[cfg(target_os = "macos")]
 fn refine_kind_for_os(name: &str, kind: CableKind) -> Option<CableKind> {
-    let Some(port) = macos_port_name(name) else {
-        return Some(kind);
+    let port = match macos_port(name) {
+        (Some(port), _) => port,
+        // Not a port: Macs with a T2 chip talk to it over an internal `en` device that is always on.
+        (None, true) => return None,
+        (None, false) => return Some(kind),
     };
     let p = port.to_lowercase();
-    if p.contains("wi-fi") || p.contains("airport") || p.contains("iphone") || p.contains("ipad") || p.contains("bluetooth") {
+    if p.contains("wi-fi") || p.contains("airport") || p.contains("iphone") || p.contains("ipad") || p.contains("bluetooth") || p.contains("ibridge") || p.contains("t2 controller") {
         None
     } else if p.contains("thunderbolt bridge") {
         Some(CableKind::Usb4Thunderbolt)
@@ -693,6 +769,7 @@ fn list_raw_adapters() -> Vec<RawAdapter> {
                     v4: Vec::new(),
                     v6_link_local: Vec::new(),
                     has_gateway: routed.contains(&i.name),
+                    manual_gateways: Vec::new(),
                     mtu: if wired { read_interface_mtu(&i.name) } else { None },
                     if_type: 0,
                     is_tunnel: false,
@@ -835,6 +912,7 @@ fn scan_adapters(adapters: Vec<RawAdapter>, wireless: bool) -> (Vec<CableInterfa
             kind,
             has_default_gateway: ad.has_gateway,
             is_link_local: v4_link_local || (!v4_ok && v6_ok),
+            fixed_address: cfg!(target_os = "windows") && !ad.ipv4_automatic && best_v4.is_some() && !v4_link_local,
             mtu: ad.mtu,
             speed_hint_mbps: ad.speed_mbps,
             eligible_for_binding: eligible,
@@ -888,6 +966,15 @@ mod tests {
                 ("USB 10/100/1000 LAN".into(), "en5".into())
             ]
         );
+    }
+
+    /// Every Mac has `fe80::1` on `lo0`. If it is missing, so are the addresses of its cables,
+    /// and the Mac turns away every computer that connects over one.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn automatic_ipv6_addresses_are_listed() {
+        let all = if_addrs::get_if_addrs().unwrap();
+        assert!(all.iter().any(|i| matches!(&i.addr, IfAddr::V6(a) if is_ipv6_link_local(&a.ip))), "{all:?}");
     }
 
     #[test]
@@ -1116,6 +1203,23 @@ mod tests {
     }
 
     #[test]
+    fn connections_go_out_over_the_cable() {
+        let link = |if_index, ip: [u8; 4]| CableLink {
+            if_index,
+            shared: false,
+            v4: vec![(ip.into(), Ipv4Addr::new(255, 255, 255, 0))],
+            v6_link_local: vec![],
+        };
+        let links = [link(5, [192, 168, 1, 2]), link(6, [10, 0, 0, 2])];
+        assert_eq!(way_to(&links, "192.168.1.125:1".parse().unwrap()), Some((5, Some(Ipv4Addr::new(192, 168, 1, 2)))));
+        assert_eq!(way_to(&links, peer_socket_addr("fe80::1%6", 1).unwrap()), Some((6, None)));
+        assert_eq!(way_to(&links, "127.0.0.1:1".parse().unwrap()), None);
+        // Two adapters on the same range: do not guess.
+        let twins = [link(5, [192, 168, 1, 2]), link(6, [192, 168, 1, 3])];
+        assert_eq!(way_to(&twins, "192.168.1.125:1".parse().unwrap()), None);
+    }
+
+    #[test]
     fn link_local_peers_need_a_link_local_cable() {
         let links = cable_links();
         assert!(peer_on_links(&links, "169.254.1.2:1".parse().unwrap()));
@@ -1135,6 +1239,7 @@ mod tests {
             v4: vec![],
             v6_link_local: vec![],
             has_gateway: false,
+            manual_gateways: vec![],
             mtu: Some(1500),
             if_type: 6,
             is_tunnel: false,
@@ -1163,6 +1268,11 @@ mod tests {
         assert!(ifaces[0].eligible_for_binding);
         assert!(ifaces[1..].iter().all(|i| !i.eligible_for_binding));
         assert!(ifaces.iter().any(|i| i.name == "Ethernet 6" && i.ip.is_empty()));
+        assert!(ifaces.iter().all(|i| !i.fixed_address));
+        let mut typed = raw("LAN", "Realtek PCIe GbE Family Controller");
+        typed.v4 = vec![(Ipv4Addr::new(192, 168, 1, 5), Ipv4Addr::new(255, 255, 255, 0))];
+        typed.ipv4_automatic = false;
+        assert!(scan_adapters(vec![typed], false).0[0].fixed_address);
         assert_eq!(links.len(), 1);
     }
 

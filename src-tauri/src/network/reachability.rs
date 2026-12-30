@@ -6,11 +6,10 @@
 //! "send failed" error.
 
 use crate::network::discovery::{peer_list, PeerInfo, Reachability};
-use crate::network::interface::peer_socket_addr;
+use crate::network::interface::{connect, peer_socket_addr};
 use std::collections::HashMap;
 use std::io::ErrorKind;
 use std::sync::{Arc, Mutex};
-use tokio::net::TcpStream;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use tokio::time::{interval, timeout, Duration, MissedTickBehavior};
@@ -22,7 +21,7 @@ async fn probe(ip: &str, port: u16) -> Reachability {
     let Ok(addr) = peer_socket_addr(ip, port) else {
         return Reachability::Unreachable;
     };
-    match timeout(Duration::from_millis(2500), TcpStream::connect(addr)).await {
+    match timeout(Duration::from_millis(2500), connect(addr)).await {
         Err(_) => Reachability::TimedOut,
         Ok(Ok(_)) => Reachability::Reachable,
         Ok(Err(e)) if e.kind() == ErrorKind::ConnectionRefused => Reachability::Refused,

@@ -770,6 +770,7 @@ mod tests {
             kind: CableKind::DirectEthernet,
             has_default_gateway: false,
             is_link_local: ip.starts_with("169.254."),
+            fixed_address: false,
             mtu: None,
             speed_hint_mbps: None,
             eligible_for_binding: true,

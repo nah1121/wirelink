@@ -12,7 +12,6 @@ use rustls::pki_types::ServerName;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::net::TcpStream;
 use tokio_rustls::client::TlsStream;
 use tokio_rustls::TlsConnector;
 
@@ -42,7 +41,7 @@ pub struct Target {
 
 pub async fn open_tls(ip: &str, port: u16, name: &str, cfg: Arc<rustls::ClientConfig>) -> Result<TlsStream<Wire>> {
     let addr = peer_socket_addr(ip, port).map_err(|_| WireLinkError::PeerNotFound(name.into()))?;
-    let tcp = tokio::time::timeout(CONNECT_LIMIT, TcpStream::connect(addr))
+    let tcp = tokio::time::timeout(CONNECT_LIMIT, crate::network::interface::connect(addr))
         .await
         .map_err(|_| WireLinkError::Link(format!("{name} did not answer.")))?
         .map_err(WireLinkError::net)?;

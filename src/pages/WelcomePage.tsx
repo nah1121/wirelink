@@ -3,7 +3,7 @@ import type { ReactNode } from "react";
 import { api } from "../api";
 import { LogoMark } from "../components/Logo";
 import { ModeSwitch } from "../components/ModeSwitch";
-import { PeerProblem } from "../components/PeerProblem";
+import { FixedAddress, PeerProblem } from "../components/PeerProblem";
 import { Button } from "../components/ui";
 import { useApp } from "../state";
 
@@ -33,6 +33,7 @@ export function WelcomePage() {
         <Step n={2} done={seen} title="Open WireLink on the other computer">
           <p>Install version {version} there too{wireless && " and set it to Wireless"}. The computers find each other by themselves.</p>
           {cable && !seen && <p role="status">Looking for the other computer. This can take up to 30 seconds.</p>}
+          {cable && !seen && <FixedAddress />}
         </Step>
         <Step n={3} done={paired.length > 0} title="Pair them">
           {paired.length > 0 ? <p>{settings.device_name} and {paired[0].name} are paired.</p>

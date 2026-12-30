@@ -137,6 +137,7 @@ export interface Adapter {
   kind: CableKind;
   has_default_gateway: boolean;
   is_link_local: boolean;
+  fixed_address: boolean;
   speed_hint_mbps: number | null;
   eligible_for_binding: boolean;
   note: string;

@@ -51,8 +51,8 @@ const diag: Diagnostics = scene === "empty" ? {
 } : {
   has_cable_link: true, status: "ready", headline: "Cable ready: USB network adapter", recommendations: [], os: "windows",
   active_interfaces: [
-    { name: "Ethernet 5", description: "USB2.0 Ethernet Adapter", ip: "192.168.7.1", kind: "usb_ethernet_adapter", has_default_gateway: false, is_link_local: false, speed_hint_mbps: 2500, eligible_for_binding: true, note: "" },
-    { name: "Ethernet", description: "Realtek PCIe GbE", ip: "192.168.1.20", kind: "direct_ethernet", has_default_gateway: true, is_link_local: false, speed_hint_mbps: 1000, eligible_for_binding: false, note: "" },
+    { name: "Ethernet 5", description: "USB2.0 Ethernet Adapter", ip: "192.168.7.1", kind: "usb_ethernet_adapter", has_default_gateway: false, is_link_local: false, fixed_address: false, speed_hint_mbps: 2500, eligible_for_binding: true, note: "" },
+    { name: "Ethernet", description: "Realtek PCIe GbE", ip: "192.168.1.20", kind: "direct_ethernet", has_default_gateway: true, is_link_local: false, fixed_address: false, speed_hint_mbps: 1000, eligible_for_binding: false, note: "" },
   ],
 };
 const entry = (name: string, is_dir: boolean, size: number, ago: number, base: string): RemoteEntry =>
@@ -61,7 +61,7 @@ if (settings.mode === "wireless") {
   peers.forEach((p) => Object.assign(p, { cable_kind: "wifi", interface_name: "WiFi", ip: "192.168.1.31" }));
   Object.assign(diag, scene === "empty" ? { status: "no_network", headline: "This computer is not on a network", recommendations: ["Connect both computers to the same Wi-Fi or router."] } : {
     headline: "Network ready: Wi-Fi",
-    active_interfaces: [{ name: "WiFi", description: "Intel(R) Wi-Fi 6E AX211 160MHz", ip: "192.168.1.20", kind: "wifi", has_default_gateway: true, is_link_local: false, speed_hint_mbps: 1201, eligible_for_binding: true, note: "" }],
+    active_interfaces: [{ name: "WiFi", description: "Intel(R) Wi-Fi 6E AX211 160MHz", ip: "192.168.1.20", kind: "wifi", has_default_gateway: true, is_link_local: false, fixed_address: false, speed_hint_mbps: 1201, eligible_for_binding: true, note: "" }],
   });
 }
 const history: HistoryEntry[] = [

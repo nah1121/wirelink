@@ -14,8 +14,7 @@ function adapterToFix(p: Peer, d: Diagnostics | null): string | null {
 
 /** Explains why a computer that is visible cannot be used. */
 export function PeerProblem({ peer }: { peer: Peer }) {
-  const { diag, say, fail } = useApp();
-  const [busy, setBusy] = useState(false);
+  const { diag } = useApp();
   const n = peer.device_name;
   let title: string;
   let steps: string[];
@@ -43,17 +42,40 @@ export function PeerProblem({ peer }: { peer: Peer }) {
       {adapter && (
         <div>
           <p>The network adapter “{adapter}” on this computer has a fixed address, which often causes this.</p>
-          <Button
-            disabled={busy}
-            onClick={() => {
-              setBusy(true);
-              api.fixAdapter(adapter).then(say, fail).finally(() => setBusy(false));
-            }}
-          >
-            {busy ? "Waiting for Windows…" : "Set it to automatic"}
-          </Button>
+          <SetAutomatic adapter={adapter} />
         </div>
       )}
+    </div>
+  );
+}
+
+function SetAutomatic({ adapter }: { adapter: string }) {
+  const { say, fail } = useApp();
+  const [busy, setBusy] = useState(false);
+  return (
+    <Button
+      disabled={busy}
+      onClick={() => {
+        setBusy(true);
+        api.fixAdapter(adapter).then(say, fail).finally(() => setBusy(false));
+      }}
+    >
+      {busy ? "Waiting for Windows…" : "Set it to automatic"}
+    </Button>
+  );
+}
+
+/** With a fixed address on this end, the other computer may never show up at all. */
+export function FixedAddress() {
+  const { diag, peers, settings } = useApp();
+  if (settings.mode === "wireless") return null;
+  const a = diag?.active_interfaces.find((i) => i.fixed_address && i.eligible_for_binding && !peers.some((p) => p.interface_name === i.name));
+  if (!a) return null;
+  return (
+    <div className="notice warn column" role="status">
+      <strong>The other computer does not show up?</strong>
+      <p>The cable port “{a.name}” of this computer has a fixed address ({a.ip}). Most computers use automatic addresses, and the two cannot find each other then. If you also plug this port into a router that needs the fixed address, write it down first.</p>
+      <div><SetAutomatic adapter={a.name} /></div>
     </div>
   );
 }

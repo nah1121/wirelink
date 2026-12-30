@@ -21,7 +21,7 @@ To see the interface with made-up data in a normal browser, run `npm run dev` an
 
 `network/interface.rs` decides which adapters are used. Announcements go out only on those, and the server refuses connections that arrive any other way.
 
-- **Wired:** direct cables only. Wi-Fi, virtual and VPN adapters, and adapters that lead to a router, are not used.
+- **Wired:** direct cables only. Wi-Fi, virtual and VPN adapters, and adapters that lead to a router, are not used. On Windows, a router typed into the settings of an adapter counts only while it answers, because it stays in the settings when the cable moves to another computer.
 - **Wireless:** also Wi-Fi, the hotspot of this computer and adapters that lead to a router. The other computer must be on the same subnet. VPN and other virtual adapters are never used.
 
 When a computer is heard in several ways, a direct cable wins over a router cable, and that over Wi-Fi. The engine looks up the address again for every file, so a running batch follows.

@@ -1,21 +1,21 @@
-Install this version on both computers. Computers that are already paired stay paired. New pairings need 0.3.0 on both.
+Install this version on both computers. Computers that are already paired stay paired.
 
-New
-- Wireless mode: send over your Wi-Fi or home network. Plug in a cable and folder transfers move over to it.
-- Big files use several encrypted connections at once, and folders with many small files go faster.
-- Right-click files or folders in Windows and choose "Send with WireLink" (on Windows 11 under "Show more options"). The tray icon can send too.
-- Send to a paired computer that is not connected yet. It goes by itself later.
-- Mark a computer as your own when pairing, and its files arrive without asking.
-- New design, with one card for each transfer.
+Fixed
+- Macs and Linux computers now connect over a cable by themselves. Before, they turned the other computer away unless you typed in an address.
+- Macs can reach the other computer again. Browsing, resuming and sending from a Mac could fail with "No route to host".
+- Windows no longer says "Goes to a router" when a cable leads to another computer and the network port has a router saved in its settings.
+- Connections stay on the cable when Wi-Fi or a VPN uses the same addresses.
+- A finished download no longer shows as "Partial" on the computer that shared the files.
 
 Better
-- Safer pairing: both screens show the same 6-digit code.
-- Transfers continue after a lost connection or a restart, and pause when a disk is full or a drive is unplugged.
-- Files keep their dates, and empty folders are copied too.
+- If a network port in Windows has a fixed address and no other computer shows up, WireLink offers to set it to automatic.
+- Security update for a component of the Linux version (RUSTSEC-2026-0724).
 
 Good to know
-- WireLink is now free for noncommercial use only. For commercial use, open an issue on GitHub first.
-- The installers are not code signed yet, so Windows and macOS may show a warning.
+- On a Mac, choose Allow when macOS asks about devices on your local network. If the other computer still cannot be reached, turn WireLink off and on in System Settings > Privacy & Security > Local Network and restart the Mac.
+- USB4 and Thunderbolt cables between Windows and a Mac did not connect in our test. Use a network cable or Wi-Fi there.
+- WireLink is free for noncommercial use only. For commercial use, open an issue on GitHub first.
+- The installers are not signed with a paid certificate, so Windows and macOS may show a warning.
 
 Downloads
 - Windows: .exe (recommended) or .msi
