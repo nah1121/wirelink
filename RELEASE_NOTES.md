@@ -9,7 +9,7 @@ Fixed
 
 Better
 - If a network port in Windows has a fixed address and no other computer shows up, WireLink offers to set it to automatic.
-- Security update for a component of the Linux version (RUSTSEC-2026-0724).
+- Security updates for components of the Linux version (RUSTSEC-2026-0724, 0740 and 0741).
 
 Good to know
 - On a Mac, choose Allow when macOS asks about devices on your local network. If the other computer still cannot be reached, turn WireLink off and on in System Settings > Privacy & Security > Local Network and restart the Mac.
