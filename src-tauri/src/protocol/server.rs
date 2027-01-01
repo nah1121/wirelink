@@ -582,7 +582,7 @@ where
             return Err(WireLinkError::ChecksumMismatch);
         }
         let saved = match small {
-            Some(data) => store_small(data, part.clone(), final_path.clone(), policy, meta, who.mark).await?,
+            Some(data) => store_small(data, part.clone(), final_path.clone(), policy, meta, who.mark, e.saving.clone()).await?,
             None => store_received(part.clone(), final_path.clone(), policy, meta, who.mark).await?,
         };
         Ok((saved, actual))

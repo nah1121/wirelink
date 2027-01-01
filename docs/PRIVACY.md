@@ -16,6 +16,7 @@ WireLink stores this on your own computer, phone or tablet:
 - a randomly created device ID and a security certificate with its private key
 - the list of paired computers
 - the queue of unfinished transfers
+- the names of small files, only while they are being saved
 - the transfer history: file names, sizes, times, the name of the other computer, the result and where the file was saved. Texts that you send or receive are stored here in full. You can turn the history off in Settings
 
 None of this is sent to us. Removing the app may leave these files behind. You can delete the `wirelink` folder in your user configuration folder (`%APPDATA%` on Windows, `~/Library/Application Support` on macOS, `~/.config` on Linux). On Android, this data is in the private storage of the app, is left out of backups and goes away when you remove the app.

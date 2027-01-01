@@ -71,24 +71,99 @@ pub fn make_dir(path: &Path) -> std::io::Result<()> {
     if path.is_dir() { Ok(()) } else { fs::create_dir_all(path) }
 }
 
-/// Files up to this size are received and checked in memory and then written in one go. Appending
-/// to a partial file and reading it again takes much longer than their contents.
+/// Files up to this size are received and checked in memory and then written once, under their
+/// final name. Opening, renaming and dating a partial file takes much longer than their contents.
 pub const SMALL_FILE: u64 = 2 * 1024 * 1024;
 
-/// Save a small file that arrived completely. It gets its final name only when it is written, so a
-/// crash or a killed app never leaves half a file that looks finished. See `publish` for the rest.
-pub fn save_small(data: &[u8], part: &Path, final_path: &Path, policy: DuplicatePolicy, meta: FileMeta) -> Result<Option<PathBuf>> {
-    use std::io::Write;
-    let written = fs::File::create(part).and_then(|mut f| {
-        f.write_all(data)?;
-        set_meta(&f, meta);
-        Ok(())
-    });
-    let saved = written.map_err(WireLinkError::from).and_then(|()| publish(part, final_path, policy));
-    if !matches!(saved, Ok(Some(_))) {
-        let _ = fs::remove_file(part);
+/// Small files that are being written at the moment, noted on disk. If the app is killed halfway,
+/// the next start removes what it cut off, so that it never passes for a complete file.
+#[derive(Default)]
+pub struct Saving(Mutex<Option<Notes>>);
+
+struct Notes {
+    file: fs::File,
+    open: usize,
+}
+
+impl Saving {
+    /// `None` keeps no notes.
+    pub fn start(path: Option<PathBuf>) -> Self {
+        let Some(path) = path else { return Self::default() };
+        let mut cut_off = std::collections::HashMap::new();
+        for line in fs::read_to_string(&path).unwrap_or_default().lines() {
+            // The last line may be cut off as well. Its file then has no contents yet.
+            let Ok((target, size)) = serde_json::from_str::<(PathBuf, Option<u64>)>(line) else { continue };
+            match size {
+                Some(size) => cut_off.insert(target, size),
+                None => cut_off.remove(&target),
+            };
+        }
+        for (target, size) in cut_off {
+            if fs::symlink_metadata(&target).is_ok_and(|m| m.is_file() && m.len() < size) {
+                log::warn!("Removing a file that was cut off while it was saved");
+                let _ = fs::remove_file(target);
+            }
+        }
+        let file = fs::File::create(&path).map_err(|e| log::warn!("No notes about files being saved: {e}")).ok();
+        Self(Mutex::new(file.map(|file| Notes { file, open: 0 })))
     }
-    saved
+
+    /// `size` when the writing starts, `None` when it is over.
+    fn note(&self, target: &Path, size: Option<u64>) {
+        use std::io::{Seek, Write};
+        let mut notes = lock(&self.0);
+        let (Some(n), Ok(mut line)) = (notes.as_mut(), serde_json::to_vec(&(target, size))) else { return };
+        line.push(b'\n');
+        n.open = if size.is_some() { n.open + 1 } else { n.open.saturating_sub(1) };
+        // One write, so that a line is there or not.
+        let _ = n.file.write(&line);
+        // File names do not stay behind.
+        if n.open == 0 && n.file.set_len(0).is_ok() {
+            let _ = n.file.rewind();
+        }
+    }
+}
+
+/// Save a small file that arrived completely. Never destroys an existing file, unless the policy is
+/// Replace. `None` means the policy is Skip and the name is taken.
+pub fn save_small(data: &[u8], part: &Path, final_path: &Path, policy: DuplicatePolicy, meta: FileMeta, saving: &Saving) -> Result<Option<PathBuf>> {
+    use std::io::Write;
+    if policy == DuplicatePolicy::Replace && final_path.symlink_metadata().is_ok() {
+        // The old contents must stay until the new ones are complete.
+        fs::write(part, data)?;
+        let saved = publish(part, final_path, policy)?;
+        if let Some(p) = &saved {
+            apply_meta(p, meta);
+        }
+        return Ok(saved);
+    }
+    for n in 0..10_000 {
+        let target = if n == 0 { final_path.to_path_buf() } else { numbered(final_path, n) };
+        match fs::OpenOptions::new().write(true).create_new(true).open(&target) {
+            Ok(mut f) => {
+                // Only now: before, the name could have belonged to a file of the user.
+                saving.note(&target, Some(data.len() as u64));
+                let written = f.write_all(data);
+                if written.is_ok() {
+                    set_meta(&f, meta);
+                }
+                drop(f);
+                if written.is_err() {
+                    let _ = fs::remove_file(&target);
+                }
+                saving.note(&target, None);
+                written?;
+                return Ok(Some(target));
+            }
+            Err(_) if target.symlink_metadata().is_ok() => {
+                if policy == DuplicatePolicy::Skip {
+                    return Ok(None);
+                }
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Err(WireLinkError::Protocol("Too many files with this name already exist.".into()))
 }
 
 /// The partial file for one source file. Its name depends on who sends it and on the source's size
@@ -308,7 +383,7 @@ mod tests {
         let d = dir("small");
         let (part, f) = (d.join("p"), d.join("a.txt"));
         let meta = FileMeta { modified_ms: Some(1_000_000_000_000), unix_mode: None };
-        let save = |t: &str, p| save_small(t.as_bytes(), &part, &f, p, meta).unwrap();
+        let save = |t: &str, p| save_small(t.as_bytes(), &part, &f, p, meta, &Saving::default()).unwrap();
         let read = |n: &str| fs::read_to_string(d.join(n)).unwrap();
         assert_eq!(save("1", DuplicatePolicy::Rename), Some(f.clone()));
         assert_eq!(save("2", DuplicatePolicy::Skip), None);
@@ -320,6 +395,34 @@ mod tests {
             assert_eq!(read_meta(&fs::metadata(d.join(n)).unwrap()).modified_ms, meta.modified_ms, "{n}");
         }
         assert!(!part.exists());
+        let _ = fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn only_files_that_were_cut_off_are_removed_at_the_next_start() {
+        let d = dir("saving");
+        let notes = d.join("saving.jsonl");
+        let put = |n: &str, t: &str| { fs::write(d.join(n), t).unwrap(); d.join(n) };
+        let saving = Saving::start(Some(notes.clone()));
+        let save = |n: &str| save_small(b"12345", &d.join("p"), &d.join(n), DuplicatePolicy::Rename, FileMeta::default(), &saving).unwrap().unwrap();
+        save("saved");
+        // Changed by the user since.
+        put("saved", "1");
+        put("mine", "1");
+        save("mine");
+        for n in ["half", "empty", "whole"] {
+            saving.note(&d.join(n), Some(5));
+        }
+        (put("half", "123"), put("empty", ""), put("whole", "12345"));
+        // Killed while writing the next note.
+        use std::io::Write;
+        fs::OpenOptions::new().append(true).open(&notes).unwrap().write_all(b"[\"").unwrap();
+        drop(saving);
+        let _again = Saving::start(Some(notes.clone()));
+        let there = |n: &str| d.join(n).exists();
+        assert!(!there("half") && !there("empty"));
+        assert!(there("whole") && there("saved") && there("mine") && there("mine (1)"));
+        assert_eq!(fs::metadata(&notes).unwrap().len(), 0);
         let _ = fs::remove_dir_all(d);
     }
 

@@ -73,6 +73,7 @@ pub struct Engine {
     pub store: Store,
     pub approvals: Approvals,
     pub locks: PathLocks,
+    pub saving: Arc<Saving>,
     pub hints: Arc<Mutex<crate::network::discovery::Hints>>,
     pub lanes: crate::transfer::lanes::Hub,
     pub history: History,
@@ -114,9 +115,9 @@ fn whole_seconds(ms: Option<i64>) -> Option<i64> {
 }
 
 /// Move a verified partial file into place. `None` means the name is taken and the policy is Skip.
-pub async fn store_small(data: Vec<u8>, part: PathBuf, final_path: PathBuf, policy: DuplicatePolicy, meta: FileMeta, mark: bool) -> Result<Option<PathBuf>> {
+pub async fn store_small(data: Vec<u8>, part: PathBuf, final_path: PathBuf, policy: DuplicatePolicy, meta: FileMeta, mark: bool, saving: Arc<Saving>) -> Result<Option<PathBuf>> {
     tokio::task::spawn_blocking(move || {
-        let saved = save_small(&data, &part, &final_path, policy, meta)?;
+        let saved = save_small(&data, &part, &final_path, policy, meta, &saving)?;
         if let Some(p) = saved.as_ref().filter(|_| mark) {
             mark_as_downloaded(p);
             apply_meta(p, meta);
@@ -154,7 +155,9 @@ impl Engine {
         gate: fn(SocketAddr, SocketAddr) -> bool,
         events: Box<dyn Fn(AppEvent) + Send + Sync>,
     ) -> Arc<Self> {
+        let notes = cfg.path.as_ref().map(|p| p.with_file_name("saving.jsonl"));
         Arc::new(Self {
+            saving: Arc::new(Saving::start(notes)),
             cfg: Mutex::new(cfg),
             identity,
             peers: Default::default(),
@@ -1062,7 +1065,7 @@ impl Engine {
         let saved = if have == 0 && size <= SMALL_FILE {
             let data = c.pull_small(&s, stop).await?;
             self.store.progress(id, &file.id, size, size);
-            store_small(data, part.clone(), final_path, policy, s.meta, mark).await?
+            store_small(data, part.clone(), final_path, policy, s.meta, mark, self.saving.clone()).await?
         } else {
             let mut last = s.start;
             let progress = |n: u64, moved: bool| {

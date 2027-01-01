@@ -214,7 +214,8 @@ impl Pc {
 
     async fn wait_file(&self, name: &str) {
         let end = Instant::now() + Duration::from_secs(30);
-        while !self.down().join(name).exists() {
+        // Small files are written under their final name, so wait for the contents too.
+        while std::fs::metadata(self.down().join(name)).map_or(0, |m| m.len()) == 0 {
             assert!(Instant::now() < end, "{name} never came");
             tokio::time::sleep(Duration::from_millis(10)).await;
         }

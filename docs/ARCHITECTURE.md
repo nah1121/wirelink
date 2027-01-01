@@ -46,6 +46,7 @@ All connections use TLS 1.3 with certificates on both ends. After pairing, a dif
 
 - Every message is a 4-byte length followed by JSON. File data follows as raw bytes.
 - Data goes to `<name>.wirelink.part` first. It gets its final name only after both computers agree on the BLAKE3 checksum of the whole file.
+- Files of up to 2 MB are checked in memory and then written once, under their final name, because renaming is slow on some systems. Files being written are noted in `saving.jsonl`. If the app is killed halfway, the next start removes the ones that were cut off.
 - A transfer continues from the partial file after a pause, a pulled cable or a restart.
 - Files of 16 MB and more use up to three extra connections (`transfer/lanes.rs`), because encrypting one connection keeps one processor core busy. Blocks of 1 MB are dealt out in turn and put back in order before they are hashed and written, so a partial file never has gaps. The other side offers a one-time token, and only the computer that the file belongs to can join with it.
 - While data should be moving but nothing arrives for 2.5 seconds, WireLink tests the address in use. Two failed tests count as a lost connection, so a slow connection is not mistaken for a dead one.
