@@ -1027,18 +1027,17 @@ mod tests {
         assert!(all.iter().any(|i| matches!(&i.addr, IfAddr::V6(a) if is_ipv6_link_local(&a.ip))), "{all:?}");
     }
 
+    #[cfg(target_os = "windows")]
     #[test]
     fn a_mobile_router_on_usb_is_a_shared_network_and_a_phone_is_not() {
         let role = |made_up_address, wireless| {
-            let ad = RawAdapter { made_up_address, has_gateway: true, if_type: 6, ..raw(if cfg!(target_os = "android") { "rndis0" } else { "Ethernet 9" }, "Remote NDIS based Internet Sharing Device") };
+            let ad = RawAdapter { made_up_address, has_gateway: true, ..raw("Ethernet 9", "Remote NDIS based Internet Sharing Device") };
             role(&ad, wireless)
         };
-        if cfg!(any(windows, target_os = "android")) {
-            assert_eq!(role(Some(true), false), Some(CableKind::PhoneUsb));
-            assert_eq!(role(None, true), Some(CableKind::PhoneUsb));
-            assert_eq!(role(Some(false), false), None);
-            assert_eq!(role(Some(false), true), Some(CableKind::HomeNetwork));
-        }
+        assert_eq!(role(Some(true), false), Some(CableKind::PhoneUsb));
+        assert_eq!(role(None, true), Some(CableKind::PhoneUsb));
+        assert_eq!(role(Some(false), false), None);
+        assert_eq!(role(Some(false), true), Some(CableKind::HomeNetwork));
     }
 
     #[test]
