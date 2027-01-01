@@ -699,14 +699,14 @@ where
                 e.store.progress(id, file, n, n - last);
             }
             last = n;
-        }, stop)
+        }, &stop)
         .await?;
         if let Err(err) = still_the_same(&path, total, meta.modified_ms) {
             // All announced bytes are across, so this is read as the answer, not as file contents.
             write_json_frame(s, &ResponseFrame::Error { message: err.friendly() }).await?;
             return Err(err);
         }
-        write_json_frame(s, &ResponseFrame::Ok { message: "Sent".into(), blake3_hex: Some(hex) }).await
+        guarded(write_json_frame(s, &ResponseFrame::Ok { message: "Sent".into(), blake3_hex: Some(hex) }), &stop, REQUEST_TIMEOUT).await
     }
     .await;
     if let Some((id, file, run)) = card {

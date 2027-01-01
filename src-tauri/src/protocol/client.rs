@@ -279,7 +279,7 @@ impl Conn {
         let sent = async {
             let hex = send_file(&mut wr, out, r.path, offset, r.size, hasher, |n| progress(n, true), stop).await?;
             still_the_same(r.path, r.size, r.meta.modified_ms)?;
-            write_json_frame(&mut wr, &RequestFrame::PushDone { blake3_hex: hex }).await
+            guarded(write_json_frame(&mut wr, &RequestFrame::PushDone { blake3_hex: hex }), stop, FINISH_LIMIT).await
         };
         let reply = tokio::select! {
             biased;

@@ -232,7 +232,8 @@ where
             on_progress(all);
         }
     }
-    w.flush().await.map_err(WireLinkError::net)?;
+    // The last piece can still be stuck in this connection.
+    guarded(async { w.flush().await.map_err(WireLinkError::net) }, &cancelled, IDLE_LIMIT * 5).await?;
     let Some(hasher) = reader.await.map_err(join_err)?? else {
         return Err(WireLinkError::Link("The connection was interrupted.".into()));
     };
@@ -425,6 +426,32 @@ mod tests {
         assert_eq!(std::fs::read(&dst).unwrap(), data);
         let _ = std::fs::remove_file(src);
         let _ = std::fs::remove_file(dst);
+    }
+
+    /// Takes everything and never gets it out, like a connection whose cable was pulled.
+    struct Stuck;
+    impl AsyncWrite for Stuck {
+        fn poll_write(self: std::pin::Pin<&mut Self>, _: &mut std::task::Context<'_>, b: &[u8]) -> std::task::Poll<std::io::Result<usize>> {
+            std::task::Poll::Ready(Ok(b.len()))
+        }
+        fn poll_flush(self: std::pin::Pin<&mut Self>, _: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Pending
+        }
+        fn poll_shutdown(self: std::pin::Pin<&mut Self>, _: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_connection_that_dies_at_the_very_end_of_a_file_can_still_be_stopped() {
+        let src = temp_file("stuck", b"the last piece");
+        let start = Instant::now();
+        let stop = || start.elapsed() > Duration::from_millis(300);
+        let mut w = Stuck;
+        let sent = send_file(&mut w, Lanes::default(), &src, 0, 14, Hasher::new(), |_| {}, stop);
+        let r = tokio::time::timeout(Duration::from_secs(5), sent).await.expect("it hangs");
+        assert!(matches!(r, Err(WireLinkError::Cancelled)), "{r:?}");
+        let _ = std::fs::remove_file(src);
     }
 
     #[tokio::test]
