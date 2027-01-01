@@ -5,7 +5,7 @@ WireLink copies files straight from one device to another, over a cable or over 
 - **Wired** uses only a cable between the two. Nothing goes over Wi-Fi.
 - **Wireless** uses your Wi-Fi or home network. If you also plug in a cable, a running folder transfer moves over to it, and back to Wi-Fi when you unplug it.
 
-It runs on Windows 11, macOS, Linux and Android 11 or newer. An Android phone or tablet connects to a computer.
+It runs on Windows 10 and 11, macOS, Linux and Android 11 or newer. An Android phone or tablet connects to a computer.
 
 ## What you need
 
@@ -43,7 +43,7 @@ The connection sets the speed, not WireLink. These figures are for one large fil
 
 Speeds marked "up to" are calculated from the connection, not measured. Both ends need the faster port or adapter. WireLink shows the speed of each connection on the Computers page: if a network cable shows 100 Mb/s where you expect 1 Gb/s, try another cable or adapter.
 
-Linux builds pass the automated tests but have not been tried between two real computers yet.
+WireLink was tried on Windows 11, but not on Windows 10 yet. Linux builds pass the automated tests but have not been tried between two real computers yet.
 
 ## What it does
 
@@ -75,7 +75,7 @@ Linux builds pass the automated tests but have not been tried between two real c
 
 | System | Installer |
 | --- | --- |
-| Windows 11 | `.exe` (recommended) or `.msi` |
+| Windows 10 or 11 | `.exe` (recommended) or `.msi` |
 | macOS, Apple Silicon | `.dmg` ending in `aarch64` |
 | macOS, Intel | `.dmg` ending in `x64` |
 | Linux | `.AppImage`, `.deb` or `.rpm` |
@@ -151,4 +151,4 @@ node tools/third_party_notices.mjs public/THIRD_PARTY_NOTICES.txt # run before a
 
 The Android app is built on GitHub by `.github/workflows/android.yml`. To build it yourself you also need JDK 17, the Android SDK and NDK, and the Rust targets `aarch64-linux-android` and `armv7-linux-androideabi`. Then run `npx tauri android build --apk --target aarch64 armv7`.
 
-To release, set the same version in `package.json`, `src-tauri/Cargo.toml` and `src-tauri/tauri.conf.json`, describe the changes in `RELEASE_NOTES.md` (the app shows it with the update), commit, and push a tag such as `v1.2.3`. The release stays a draft until every platform is built and checked. See [docs/SIGNING.md](docs/SIGNING.md) for signing and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the design.
+To release, set the same version in `package.json`, `src-tauri/Cargo.toml` and `src-tauri/tauri.conf.json`, describe the changes in `RELEASE_NOTES.md` (plain text, the app shows it with the update, and the release page is made from it), commit, and push a tag such as `v1.2.3`. The release stays a draft until every platform is built and checked. See [docs/SIGNING.md](docs/SIGNING.md) for signing and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the design.

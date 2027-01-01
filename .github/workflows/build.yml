@@ -352,5 +352,18 @@ jobs:
           gh api -H "Accept: application/octet-stream" "repos/$REPO/releases/assets/$id" > "$RUNNER_TEMP/uploaded.json"
           node tools/release_manifest.mjs check "$RUNNER_TEMP/uploaded.json" --tag "$TAG"
 
+      - name: Write the release page
+        run: |
+          work="$RUNNER_TEMP/page"
+          mkdir -p "$work"
+          gh api "repos/$REPO/releases/$RELEASE_ID/assets?per_page=100" > "$work/assets.json"
+          node tools/release_page.mjs --assets "$work/assets.json" --tag "$TAG" --repo "$REPO" --out "$work"
+          while IFS=$'\t' read -r id name label; do
+            gh api -X PATCH "repos/$REPO/releases/assets/$id" -f name="$name" -f label="$label" --silent
+          done < "$work/labels.tsv"
+
+      # The page goes in with the same request: a run that failed before leaves the plain notes.
       - name: Publish the release
-        run: gh api -X PATCH "repos/$REPO/releases/$RELEASE_ID" -F draft=false -f make_latest=true --jq .html_url
+        run: |
+          gh api -X PATCH "repos/$REPO/releases/$RELEASE_ID" -F draft=false -f make_latest=true \
+            -F body=@"$RUNNER_TEMP/page/page.md" --jq .html_url

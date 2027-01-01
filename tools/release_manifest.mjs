@@ -82,7 +82,8 @@ function build() {
   if (problems.length) fail(problems);
   const manifest = {
     version: release.tag_name.replace(/^v/, ""),
-    notes: release.body ?? "",
+    // Not from the release: its page has Markdown, and the app shows plain text.
+    notes: readFileSync(join(fileURLToPath(new URL("..", import.meta.url)), "RELEASE_NOTES.md"), "utf8").replace(/\r\n/g, "\n").trim(),
     pub_date: new Date().toISOString(),
     platforms,
   };

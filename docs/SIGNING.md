@@ -15,7 +15,7 @@ Add all secrets in the GitHub repository under Settings > Secrets and variables 
 1. Push a tag such as `v1.2.3`.
 2. `prepare` checks that the tag matches the three version files, runs the type check, tests and licence check, and creates a draft release.
 3. `build` builds Linux, Windows and both macOS versions and uploads them to the draft. Meanwhile, attach the signed Android app to the draft by hand, see [Android](#android).
-4. `publish` stops if the Android app is missing. It writes `latest.json`, uploads it, downloads it again and checks that it covers Windows, both macOS types and Linux, and that every update was signed with the key the app trusts. Then it publishes the release.
+4. `publish` stops if the Android app is missing. It writes `latest.json`, uploads it, downloads it again and checks that it covers Windows, both macOS types and Linux, and that every update was signed with the key the app trusts. Then it writes the release page with `tools/release_page.mjs` and publishes the release.
 
 If a step fails, the release stays a draft and users keep getting the previous version. Fix the cause and use "Re-run failed jobs". If the code has to change, delete the draft and release a new version number.
 
