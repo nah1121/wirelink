@@ -71,44 +71,24 @@ pub fn make_dir(path: &Path) -> std::io::Result<()> {
     if path.is_dir() { Ok(()) } else { fs::create_dir_all(path) }
 }
 
-/// Files up to this size are received and checked in memory and then written once, under their
-/// final name. Opening, renaming and dating a partial file takes much longer than their contents.
+/// Files up to this size are received and checked in memory and then written in one go. Appending
+/// to a partial file and reading it again takes much longer than their contents.
 pub const SMALL_FILE: u64 = 2 * 1024 * 1024;
 
-/// Save a small file that arrived completely. Never destroys an existing file, unless the policy is
-/// Replace. `None` means the policy is Skip and the name is taken.
+/// Save a small file that arrived completely. It gets its final name only when it is written, so a
+/// crash or a killed app never leaves half a file that looks finished. See `publish` for the rest.
 pub fn save_small(data: &[u8], part: &Path, final_path: &Path, policy: DuplicatePolicy, meta: FileMeta) -> Result<Option<PathBuf>> {
     use std::io::Write;
-    if policy == DuplicatePolicy::Replace && final_path.symlink_metadata().is_ok() {
-        // The old contents must stay until the new ones are complete.
-        fs::write(part, data)?;
-        let saved = publish(part, final_path, policy)?;
-        if let Some(p) = &saved {
-            apply_meta(p, meta);
-        }
-        return Ok(saved);
+    let written = fs::File::create(part).and_then(|mut f| {
+        f.write_all(data)?;
+        set_meta(&f, meta);
+        Ok(())
+    });
+    let saved = written.map_err(WireLinkError::from).and_then(|()| publish(part, final_path, policy));
+    if !matches!(saved, Ok(Some(_))) {
+        let _ = fs::remove_file(part);
     }
-    for n in 0..10_000 {
-        let target = if n == 0 { final_path.to_path_buf() } else { numbered(final_path, n) };
-        match fs::OpenOptions::new().write(true).create_new(true).open(&target) {
-            Ok(mut f) => {
-                if let Err(e) = f.write_all(data) {
-                    drop(f);
-                    let _ = fs::remove_file(&target);
-                    return Err(e.into());
-                }
-                set_meta(&f, meta);
-                return Ok(Some(target));
-            }
-            Err(_) if target.symlink_metadata().is_ok() => {
-                if policy == DuplicatePolicy::Skip {
-                    return Ok(None);
-                }
-            }
-            Err(e) => return Err(e.into()),
-        }
-    }
-    Err(WireLinkError::Protocol("Too many files with this name already exist.".into()))
+    saved
 }
 
 /// The partial file for one source file. Its name depends on who sends it and on the source's size

@@ -210,8 +210,9 @@ object Phone {
 
   /**
    * The path of a file that another app handed over, or of a copy if it has none. Only files on
-   * the shared storage count: an app could otherwise name WireLink's own private files. WireLink
-   * may read more than that app, so the app must also have passed on the right to read it.
+   * the shared storage count: an app could otherwise name WireLink's own private files. An app
+   * can name photos that it may not read itself. They go nowhere until the user has seen them and
+   * picked one of their own computers, and the app gets nothing back.
    */
   private fun resolve(ctx: Context, uri: Uri, picked: Boolean): String? {
     if (uri.scheme != "content" || uri.authority == "${ctx.packageName}.fileprovider") return null

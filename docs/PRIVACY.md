@@ -34,7 +34,7 @@ A paired computer can also see the contents of the folder you share.
 - **Notifications and running in the background:** to receive while the app is not on the screen. Press Stop in the notification to end it.
 - **Network and Wi-Fi:** to find your computers and connect to them. Android calls one of these permissions internet access. WireLink uses it only for your own network or cable.
 
-While WireLink is not on the screen, an Android device leaves its name out of the announcement and refuses new pairings.
+In Wireless mode, while WireLink is not on the screen, an Android device leaves its name out of the announcement and refuses new pairings.
 
 If you pick a file that is stored in a cloud app, that app downloads it first. WireLink then sends the copy.
 

@@ -95,7 +95,7 @@ You use WireLink from your normal user account.
 - On a shared network, others can see the name of your computer and ask to pair. On public Wi-Fi, turn off "Let new computers find this one" in Settings, or use Wired.
 - Compare the code on both screens when you pair. That comparison is what confirms you are connected to the right computer.
 - A paired computer can open the folder you chose to share. Share a folder made for this purpose, not your whole home folder. On Android, the first start suggests sharing all folders, including photos. Choose one folder there to share less.
-- An Android device shows itself to new computers only while WireLink is on its screen.
+- In Wireless mode, an Android device shows itself to new computers only while WireLink is on its screen.
 - There are no accounts, analytics or advertising. Files go directly from one computer to the other. See [Privacy](docs/PRIVACY.md).
 - On computers, the app contacts the internet only to ask GitHub for new versions: shortly after it starts, every 6 hours, and when you check in Settings. The Android app does not check. Transfers work without an internet connection.
 

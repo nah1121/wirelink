@@ -760,13 +760,18 @@ fn refine_kind_for_os(_name: &str, kind: CableKind) -> Option<CableKind> {
 
 #[cfg(target_os = "windows")]
 fn classify_adapter(ad: &RawAdapter) -> Option<CableKind> {
-    classify_windows_adapter(&WindowsAdapterFacts {
+    let kind = classify_windows_adapter(&WindowsAdapterFacts {
         name: &ad.name,
         description: &ad.description,
         if_type: ad.if_type,
         is_tunnel: ad.is_tunnel,
         is_hardware: ad.is_hardware,
-    })
+    })?;
+    // Network adapters on USB can run on this driver of Windows too, but have a maker's address.
+    if kind == CableKind::PhoneUsb && ad.made_up_address == Some(false) && ad.description.to_lowercase().contains("usbncm") {
+        return Some(CableKind::UsbEthernetAdapter);
+    }
+    Some(kind)
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -1038,6 +1043,15 @@ mod tests {
         assert_eq!(role(None, true), Some(CableKind::PhoneUsb));
         assert_eq!(role(Some(false), false), None);
         assert_eq!(role(Some(false), true), Some(CableKind::HomeNetwork));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn a_network_adapter_on_the_driver_for_phones_is_still_a_cable() {
+        let ad = |made_up_address| RawAdapter { made_up_address, ..raw("Ethernet 7", "UsbNcm Host Device") };
+        assert_eq!(role(&ad(Some(false)), false), Some(CableKind::UsbEthernetAdapter));
+        assert_eq!(role(&ad(Some(false)), true), Some(CableKind::UsbEthernetAdapter));
+        assert_eq!(role(&ad(Some(true)), false), Some(CableKind::PhoneUsb));
     }
 
     #[test]

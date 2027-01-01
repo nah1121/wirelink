@@ -24,9 +24,8 @@ const PACKAGES = [
   { match: /_amd64\.deb$/, target: "linux-x86_64", bundle: "deb" },
   { match: /\.x86_64\.rpm$/, target: "linux-x86_64", bundle: "rpm" },
 ];
-// Installers without an updater signature that still have to be in every release. The .apk is
-// attached by hand, see docs/SIGNING.md.
-const OTHER_INSTALLERS = [/_aarch64\.dmg$/, /_x64\.dmg$/, /_android\.apk$/];
+// Installers without an updater signature that still have to be in every release.
+const OTHER_INSTALLERS = [/_aarch64\.dmg$/, /_x64\.dmg$/];
 
 const { values: opt, positionals } = parseArgs({
   allowPositionals: true,
@@ -77,6 +76,9 @@ function build() {
   for (const re of OTHER_INSTALLERS) {
     if (!assets.some((n) => re.test(n))) problems.push(`no asset matches ${re}`);
   }
+  // Attached by hand, so also check that it is the one for this version. See docs/SIGNING.md.
+  const apk = `WireLink_${release.tag_name.replace(/^v/, "")}_android.apk`;
+  if (!assets.includes(apk)) problems.push(`${apk} is missing`);
   if (problems.length) fail(problems);
   const manifest = {
     version: release.tag_name.replace(/^v/, ""),
