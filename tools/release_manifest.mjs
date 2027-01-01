@@ -24,8 +24,9 @@ const PACKAGES = [
   { match: /_amd64\.deb$/, target: "linux-x86_64", bundle: "deb" },
   { match: /\.x86_64\.rpm$/, target: "linux-x86_64", bundle: "rpm" },
 ];
-// Installers without an updater signature that still have to be in every release.
-const OTHER_INSTALLERS = [/_aarch64\.dmg$/, /_x64\.dmg$/];
+// Installers without an updater signature that still have to be in every release. The .apk is
+// attached by hand, see docs/SIGNING.md.
+const OTHER_INSTALLERS = [/_aarch64\.dmg$/, /_x64\.dmg$/, /_android\.apk$/];
 
 const { values: opt, positionals } = parseArgs({
   allowPositionals: true,

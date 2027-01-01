@@ -3,7 +3,7 @@
 //   node tools/third_party_notices.mjs THIRD_PARTY_NOTICES.txt    write the notices file
 //   node tools/third_party_notices.mjs --check                    only test the licences (CI)
 //
-// Rust crates come from `cargo metadata` for the four targets we release (normal and build
+// Rust crates come from `cargo metadata` for the targets we release (normal and build
 // dependencies, not dev-dependencies). npm packages are the production entries of
 // package-lock.json, read from node_modules, so run `npm ci` first.
 // The check fails on GPL, LGPL, AGPL and SSPL when no other licence can be chosen, and on
@@ -19,6 +19,14 @@ const TARGETS = [
   "aarch64-apple-darwin",
   "x86_64-apple-darwin",
   "x86_64-unknown-linux-gnu",
+  "aarch64-linux-android",
+  "armv7-linux-androideabi",
+];
+// From src-tauri/gen/android/app/build.gradle.kts, with what they bring along.
+const ANDROID_LIBRARIES = [
+  ["AndroidX (webkit, appcompat, activity, lifecycle and the libraries they use)", "https://github.com/androidx/androidx", "The Android Open Source Project"],
+  ["Material Components for Android", "https://github.com/material-components/material-components-android", "Google LLC"],
+  ["Kotlin standard library and coroutines", "https://github.com/JetBrains/kotlin", "JetBrains s.r.o. and contributors"],
 ];
 const FORBIDDEN = /^(A?GPL|LGPL|SSPL|UNLICENSED$)/i;
 const LICENCE_FILE = /^(licen[cs]e|copying|copyright|notice|unlicense)/i;
@@ -108,6 +116,14 @@ function npmPackages() {
     });
 }
 
+function androidPackages(rust) {
+  const apache = rust.flatMap((p) => p.texts).find((t) => /^\s*Apache License\s+Version 2\.0/.test(t) && /END OF TERMS AND CONDITIONS/.test(t));
+  if (!apache) throw new Error("No crate brought the text of the Apache licence.");
+  return ANDROID_LIBRARIES.map(([name, url, authors]) => ({
+    source: "Android app only", name, version: "", licence: "Apache-2.0", url, authors, texts: [apache],
+  }));
+}
+
 /** True when the SPDX expression can be satisfied without a forbidden licence. */
 function isAllowed(expression) {
   const tokens = expression.match(/\(|\)|[^\s()]+/g) ?? [];
@@ -132,7 +148,8 @@ function isAllowed(expression) {
   return ok && i === tokens.length;
 }
 
-const packages = [...rustPackages(), ...npmPackages()].sort(
+const rust = rustPackages();
+const packages = [...rust, ...androidPackages(rust), ...npmPackages()].sort(
   (a, b) => a.name.localeCompare(b.name) || a.version.localeCompare(b.version),
 );
 const bad = packages.filter((p) => !p.licence || !isAllowed(p.licence));
@@ -154,7 +171,7 @@ if (outPath) {
   const entries = packages.map((p) => {
     const refs = [...new Set(p.texts.map(number))];
     return [
-      `${p.name} ${p.version} (${p.source})`,
+      `${[p.name, p.version].filter(Boolean).join(" ")} (${p.source})`,
       `  Licence: ${p.licence ?? "not declared"}`,
       `  Repository: ${p.url}`,
       ...(/MPL/.test(p.licence ?? "") ? [`  Source code for this version: ${p.sourceUrl}`] : []),

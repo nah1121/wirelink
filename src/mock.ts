@@ -29,14 +29,14 @@ const batch = (id: string, more: Partial<Batch>): Batch => ({
 const fresh = scene === "new";
 let settings: Settings = {
   device_name: "Home Laptop", shared_dir: "C:\\Users\\me\\WireLinkShared", shared_warning: null,
-  download_dir: "C:\\Users\\me\\Downloads\\WireLink", auto_accept: false, duplicate_policy: "rename", history_enabled: true,
+  download_dir: "C:\\Users\\me\\Downloads\\WireLink", auto_accept: false, duplicate_policy: "rename", auto_resume: true, history_enabled: true,
   start_with_windows: false, close_to_tray: true, notifications: true, onboarded: !fresh,
   mode: new URLSearchParams(location.search).has("wifi") ? "wireless" : "wired", discoverable: true,
 };
-let devices = fresh ? [] : [device("p1", "Studio PC", "windows"), device("p2", "MacBook Air", "macos")];
+let devices = fresh ? [] : [device("p1", "Studio PC", "windows"), device("p2", "MacBook Air", "macos"), device("p4", "Somebody's Galaxy Tab", "android")];
 const peers: Peer[] = fresh ? [peer("p3", "Office PC", { trusted: false })]
   : scene === "offline" ? [peer("p1", "Studio PC", { reachability: "timed_out", ip: "169.254.10.2" })]
-  : scene === "empty" ? [] : [peer("p1", "Studio PC"), peer("p3", "Office PC", { trusted: false })];
+  : scene === "empty" ? [] : [peer("p1", "Studio PC"), peer("p4", "Somebody's Galaxy Tab", { os: "android" }), peer("p3", "Office PC", { trusted: false })];
 let transfers: Batch[] = scene === "busy" || scene === "ask" ? [
   batch("a", { label: "Summer trip", state: "active", file_count: 1840, files_done: 712, total_bytes: 24.6e9, done_bytes: 9.3e9, speed: 236e6, eta_secs: 65, current_file: "Summer trip/Day 4/DSC_0713.RAW", can_pause: true }),
   batch("b", { label: "Client archive with a really long folder name that has to be cut somewhere.zip", direction: "receive", state: "waiting_for_peer", total_bytes: 3e9, done_bytes: 1.1e9, can_pause: true }),
@@ -45,6 +45,7 @@ let transfers: Batch[] = scene === "busy" || scene === "ask" ? [
   batch("e", { label: "Budget 2026.xlsx", direction: "receive", state: "completed", files_done: 1, total_bytes: 482000, done_bytes: 482000, saved_path: "x", finished_epoch: now - 900 }),
   batch("f", { label: "setup.iso", state: "declined", note: "Studio PC did not accept this.", can_retry: true, finished_epoch: now - 5000 }),
 ] : [];
+const onPhone = new URLSearchParams(location.search).has("phone");
 const diag: Diagnostics = scene === "empty" ? {
   has_cable_link: false, active_interfaces: [], status: "no_cable_detected", headline: "No cable connection found", os: "windows",
   recommendations: ["Connect the two computers with a network (Ethernet) cable. If a computer has no network port, use a USB network adapter.", "Charging cables do not work."],
@@ -64,6 +65,11 @@ if (settings.mode === "wireless") {
     active_interfaces: [{ name: "WiFi", description: "Intel(R) Wi-Fi 6E AX211 160MHz", ip: "192.168.1.20", kind: "wifi", has_default_gateway: true, is_link_local: false, fixed_address: false, speed_hint_mbps: 1201, eligible_for_binding: true, note: "" }],
   });
 }
+if (onPhone) {
+  Object.assign(settings, { device_name: "Tab S9", shared_dir: "/storage/emulated/0/WireLinkShared", download_dir: "/storage/emulated/0/Download/WireLink" });
+  Object.assign(diag, { os: "android" });
+}
+const tree: Record<string, string[]> = { "/storage/emulated/0": ["DCIM", "Documents", "Download", "Music", "Pictures"], "/storage/emulated/0/DCIM": ["Camera", "Screenshots"] };
 const history: HistoryEntry[] = [
   { id: "h1", direction: "receive", peer_name: "Studio PC", file_name: "Budget 2026.xlsx", total_bytes: 482000, status: "completed", error: null, saved_path: "x", finished_epoch: now - 900, file_count: 1, files_failed: 0, text: null },
   { id: "h2", direction: "send", peer_name: "Studio PC", file_name: "Projects", total_bytes: 1.2e9, status: "partial", error: null, saved_path: null, finished_epoch: now - 4000, file_count: 340, files_failed: 2, text: null },
@@ -73,9 +79,10 @@ const view = (stage: string) => ({ session_id: "s", stage, peer_name: "Office PC
 
 const calls: Record<string, (a: any) => unknown> = {
   snapshot: (): Snapshot => ({
-    version: "0.3.0", os: "windows", settings, devices, peers, transfers, notes: [],
+    version: "0.3.0", os: onPhone ? "android" : "windows", settings, devices, peers, transfers, notes: [],
     requests: scene === "ask" ? [{ request_id: "r", peer_id: "p1", peer_name: "Studio PC", kind: "files", label: "Wedding video", file_count: 48, total_bytes: 61e9 }] : [],
     texts: scene === "text" ? [{ id: "t", peer_name: "Studio PC", text: "Wi-Fi name: Guest\nhttps://example.com/form", received_epoch: now - 60 }] : [],
+    pairing: null,
   }),
   get_diagnostics: () => diag,
   update_settings: ({ patch }) => (settings = { ...settings, ...patch }),
@@ -101,7 +108,11 @@ const calls: Record<string, (a: any) => unknown> = {
   measure: ({ path }) => ({ files: path.length * 40, bytes: path.length * 3e8 }),
   get_history: () => history,
   remove_transfer: ({ id }) => { transfers = transfers.filter((t) => t.id !== id); emit("transfers", transfers); return true; },
-  check_for_update: () => ({ version: "0.3.1", current: "0.3.0", notes: "Fixes and faster folders." }),
+  phone_status: () => ({ files: scene !== "access", notifications: scene !== "access", battery: false, front: true, usb: scene === "usb" }),
+  phone_folders: ({ path }) => path === "" ? { path, parent: null, folders: [{ name: "Internal storage", path: "/storage/emulated/0" }, { name: "SD card", path: "/storage/1234-5678" }] }
+    : { path, parent: path === "/storage/emulated/0" ? "" : path.replace(/\/[^/]+$/, ""), folders: (tree[path] ?? []).map((name) => ({ name, path: `${path}/${name}` })) },
+  phone_pick: () => ["/storage/emulated/0/DCIM/Camera/20270101_120000.jpg"],
+  check_for_update: () => ({ version: "0.4.0", current: "0.3.1", notes: "Android app and faster recovery." }),
 };
 
 export async function invoke<T>(cmd: string, args: Record<string, unknown> = {}): Promise<T> {

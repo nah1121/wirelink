@@ -1,10 +1,11 @@
 # Signing and releasing
 
-There are two separate kinds of signature:
+There are three separate kinds of signature:
 
 | Signature | What it does | Needed? |
 | --- | --- | --- |
 | Updater key | Installed copies only accept updates signed with it | Yes. The release is not published without it |
+| Android key | Android installs a new version over the old one only if both have the same signature | Yes, for the `.apk` |
 | Code signing (Windows, Apple) | Tells the operating system who made the app, which reduces warnings | Optional in the workflow, advised |
 
 Add all secrets in the GitHub repository under Settings > Secrets and variables > Actions, or in the `release` environment described below. Never put them in a file in the repository.
@@ -13,8 +14,8 @@ Add all secrets in the GitHub repository under Settings > Secrets and variables 
 
 1. Push a tag such as `v1.2.3`.
 2. `prepare` checks that the tag matches the three version files, runs the type check, tests and licence check, and creates a draft release.
-3. `build` builds Linux, Windows and both macOS versions and uploads them to the draft.
-4. `publish` writes `latest.json`, uploads it, downloads it again and checks that it covers Windows, both macOS types and Linux, and that every update was signed with the key the app trusts. Then it publishes the release.
+3. `build` builds Linux, Windows and both macOS versions and uploads them to the draft. Meanwhile, attach the signed Android app to the draft by hand, see [Android](#android).
+4. `publish` stops if the Android app is missing. It writes `latest.json`, uploads it, downloads it again and checks that it covers Windows, both macOS types and Linux, and that every update was signed with the key the app trusts. Then it publishes the release.
 
 If a step fails, the release stays a draft and users keep getting the previous version. Fix the cause and use "Re-run failed jobs". If the code has to change, delete the draft and release a new version number.
 
@@ -36,6 +37,25 @@ You are then asked twice: before the build gets the secrets, and before the rele
 | `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | Its password |
 
 **Keep this key and make an offline backup of it.** If it is lost or replaced, installed copies refuse every later update and users have to reinstall by hand. If it leaks, someone else can sign updates that your users' computers accept.
+
+## Android
+
+The workflow `android.yml` builds the app for 64-bit and 32-bit devices. It signs it if these two secrets exist. Without them it only checks that the app can be built.
+
+| Secret | Content |
+| --- | --- |
+| `ANDROID_KEYSTORE` | The keystore file in base64. The name of the key in it is `wirelink` |
+| `ANDROID_KEYSTORE_PASSWORD` | Its password, the same for the keystore and the key |
+
+The release workflow does not use this key. Build the signed app from the same source, test it on a device, and attach it to the draft while the other builds run:
+
+```bash
+gh release upload v1.2.3 WireLink_1.2.3_android.apk
+```
+
+If `publish` ran before that, attach the file and use "Re-run failed jobs".
+
+**Keep an offline backup of this key too.** Without it, people have to remove the app and install it again to get a new version, and lose their pairings.
 
 ## Windows
 

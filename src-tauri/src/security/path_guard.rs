@@ -77,7 +77,7 @@ fn check_contained(root: &Path, path: &Path) -> Result<()> {
 
 /// Resolve a peer-supplied path for writing: names are made safe for every OS.
 pub fn resolve_safe_path(root_dir: &Path, relative_path: &str) -> Result<PathBuf> {
-    std::fs::create_dir_all(root_dir)?;
+    crate::transfer::files::make_dir(root_dir)?;
     let mut resolved = root_dir.to_path_buf();
     for name in components(relative_path)? {
         resolved.push(sanitize_component(&name));

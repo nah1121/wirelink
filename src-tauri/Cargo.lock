@@ -5479,7 +5479,7 @@ dependencies = [
 
 [[package]]
 name = "wirelink"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "base64 0.22.1",
  "blake3",
@@ -5487,8 +5487,11 @@ dependencies = [
  "env_logger",
  "hex",
  "if-addrs",
+ "jni 0.21.1",
  "libc",
  "log",
+ "ndk-context",
+ "notify-rust",
  "rcgen",
  "rfd",
  "rustls",

@@ -23,6 +23,10 @@ pub struct BatchInfo {
     /// Goes up each time a person presses Resume or Retry, so a stopped batch can start again.
     #[serde(default)]
     pub attempt: u32,
+    /// How often the connection was lost while something was moving. Lets the receiver decide
+    /// whether to go on by itself.
+    #[serde(default)]
+    pub interruptions: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

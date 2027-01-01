@@ -245,7 +245,7 @@ async fn exchange(e: &Arc<Engine>, peer: &PeerInfo) -> Result<(TlsStream<crate::
     let me = e.identity.fingerprint_sha256.clone();
     let fp = peer.fingerprint_sha256.to_lowercase();
     let cfg = e.identity.build_pairing_client_config(&fp)?;
-    let mut s = open_tls(&peer.ip, peer.port, &peer.device_name, cfg).await?;
+    let mut s = open_tls(&peer.ip, peer.port, &peer.device_name, cfg, Default::default()).await?;
     let mine = nonce();
     let (device_id, name) = {
         let c = lock(&e.cfg);

@@ -5,6 +5,7 @@ import { LogoMark } from "../components/Logo";
 import { ModeSwitch } from "../components/ModeSwitch";
 import { FixedAddress, PeerProblem } from "../components/PeerProblem";
 import { Button } from "../components/ui";
+import { isPhone } from "../phone";
 import { useApp } from "../state";
 
 /** First run. The steps tick themselves off as they happen. */
@@ -21,17 +22,19 @@ export function WelcomePage() {
   return (
     <main className="welcome">
       <LogoMark size={72} />
-      <h1>Connect your two computers</h1>
-      <p>WireLink copies files straight from one computer to the other. No internet, no account.</p>
+      <h1>{isPhone ? "Connect to your computer" : "Connect your two computers"}</h1>
+      <p>WireLink copies files straight from one to the other. No internet, no account.</p>
       <ModeSwitch />
       <ol>
-        <Step n={1} done={cable} title={wireless ? "Connect both to the same network" : "Plug a cable into both computers"}>
-          <p>{wireless ? "The same Wi-Fi or router. Without one, turn on the mobile hotspot on one computer and connect the other to it." : "A network cable works, with a USB network adapter if there is no port. So does a USB4 or Thunderbolt cable. USB charging cables do not."}</p>
+        <Step n={1} done={cable} title={wireless ? "Connect both to the same network" : isPhone ? "Connect a USB cable to the computer" : "Plug a cable into both computers"}>
+          <p>{wireless ? "The same Wi-Fi or router. Without one, turn on the mobile hotspot on one and connect the other to it."
+            : isPhone ? "Then open Android's settings and turn on USB tethering. It is greyed out until the cable is in. If the computer is a Mac, choose Wireless on both."
+            : "A network cable works, with a USB network adapter if there is no port. So does a USB4 or Thunderbolt cable. USB charging cables do not."}</p>
           {!cable && diag && <p className="tone warn" role="status">{diag.headline}</p>}
           {!cable && diag && !["no_cable_detected", "no_network"].includes(diag.status) && <ul>{diag.recommendations.map((r) => <li key={r}>{r}</li>)}</ul>}
         </Step>
         <Step n={2} done={seen} title="Open WireLink on the other computer">
-          <p>Install version {version} there too{wireless && " and set it to Wireless"}. The computers find each other by themselves.</p>
+          <p>Install version {version} there too{wireless && " and set it to Wireless"}. The two find each other by themselves.</p>
           {cable && !seen && <p role="status">Looking for the other computer. This can take up to 30 seconds.</p>}
           {cable && !seen && <FixedAddress />}
         </Step>

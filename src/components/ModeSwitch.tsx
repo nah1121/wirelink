@@ -1,12 +1,13 @@
 import { Cable, Wifi } from "lucide-react";
 import { useState } from "react";
 import { api } from "../api";
+import { isPhone } from "../phone";
 import { useApp } from "../state";
 import type { LinkMode } from "../types";
 
 const MODES: { id: LinkMode; name: string; hint: string; icon: typeof Wifi }[] = [
-  { id: "wired", name: "Wired", hint: "Only over a cable between two computers", icon: Cable },
-  { id: "wireless", name: "Wireless", hint: "Over your Wi-Fi or home network, and over a cable when there is one", icon: Wifi },
+  { id: "wired", name: "Wired", hint: isPhone ? "Only over a USB cable to a computer" : "Only over a cable between two computers", icon: Cable },
+  { id: "wireless", name: "Wireless", hint: isPhone ? "Over your Wi-Fi, and over a USB cable when there is one" : "Over your Wi-Fi or home network, and over a cable when there is one", icon: Wifi },
 ];
 
 export function ModeSwitch() {

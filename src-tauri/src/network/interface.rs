@@ -14,6 +14,8 @@ pub enum CableKind {
     DirectEthernet,
     UsbEthernetAdapter,
     UnknownWired,
+    /// A phone on a USB cable with USB tethering turned on, seen from either end.
+    PhoneUsb,
     /// Ethernet to a router or switch, shared with other computers. Wireless mode only.
     HomeNetwork,
     /// Wi-Fi, including a hotspot of this computer. Wireless mode only.
@@ -21,7 +23,7 @@ pub enum CableKind {
 }
 
 impl CableKind {
-    /// Other people's computers can be on it too.
+    /// Other people's computers can be on it too. Not used in Wired mode.
     pub fn is_shared(self) -> bool {
         matches!(self, Self::HomeNetwork | Self::Wifi)
     }
@@ -88,6 +90,11 @@ fn classify_interface_name(name: &str) -> Option<CableKind> {
     // excluded names like "Local Area Connection".
     if lower == "lo" || lower.starts_with("lo:") || lower.contains("loopback") {
         return None;
+    }
+
+    // What Android calls its end of a USB cable with tethering on. The names depend on the phone.
+    if cfg!(target_os = "android") && ["rndis", "ncm", "usb"].iter().any(|p| lower.starts_with(p)) {
+        return Some(CableKind::PhoneUsb);
     }
 
     let excluded = [
@@ -174,6 +181,11 @@ pub fn classify_windows_adapter(a: &WindowsAdapterFacts) -> Option<CableKind> {
             return None;
         }
         return classify_interface_name(a.name);
+    }
+    // Before the list below, which has "internet sharing" in it: Windows calls phones
+    // "Remote NDIS based Internet Sharing Device".
+    if ETHERNET_TYPES.contains(&a.if_type) && ["remote ndis", "rndis", "usbncm"].iter().any(|p| desc.contains(p)) {
+        return Some(CableKind::PhoneUsb);
     }
     if NOT_A_CABLE.iter().any(|p| desc.contains(p)) {
         return None;
@@ -385,7 +397,8 @@ pub async fn connect(peer: SocketAddr) -> std::io::Result<tokio::net::TcpStream>
     if let Some((_index, _name, own)) = way {
         // On Linux and Macs the own address does not decide which adapter is used.
         // Linux before 5.7 does not let a normal user choose; the route decides there.
-        #[cfg(target_os = "linux")]
+        // Without this, Android may use mobile data to look for a computer on the Wi-Fi.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         if let Err(e) = socket.bind_device(Some(_name.as_bytes())) {
             log::info!("Could not choose the adapter {_name}: {e}");
         }
@@ -518,6 +531,8 @@ pub struct RawAdapter {
     pub ip_enabled: bool,
     /// IPv4 address assigned automatically (known on Windows only).
     pub ipv4_automatic: bool,
+    /// The hardware address is a random one and not from a maker; `None` if the OS does not say.
+    pub made_up_address: Option<bool>,
     /// What the hardware says it runs at right now.
     pub speed_mbps: Option<u32>,
 }
@@ -649,6 +664,17 @@ fn default_route_interfaces() -> Vec<String> {
     Vec::new()
 }
 
+#[cfg(target_os = "linux")]
+fn made_up_address(name: &str) -> Option<bool> {
+    let mac = std::fs::read_to_string(format!("/sys/class/net/{name}/address")).ok()?;
+    u8::from_str_radix(mac.get(..2)?, 16).ok().map(|b| b & 2 != 0)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+fn made_up_address(_name: &str) -> Option<bool> {
+    None
+}
+
 /// Refine a name-based guess with what the OS knows: Wi-Fi radios, phone tethering and
 /// USB-attached NICs cannot be told apart from the name alone on Linux and macOS.
 #[cfg(target_os = "linux")]
@@ -658,6 +684,12 @@ fn refine_kind_for_os(name: &str, kind: CableKind) -> Option<CableKind> {
         || std::path::Path::new(&format!("{base}/phy80211")).exists()
     {
         return None;
+    }
+    // Phones. Real USB network adapters use the second driver too, but have a maker's address.
+    if let Ok(driver) = std::fs::read_link(format!("{base}/device/driver")) {
+        if driver.ends_with("rndis_host") || (driver.ends_with("cdc_ncm") && made_up_address(name) == Some(true)) {
+            return Some(CableKind::PhoneUsb);
+        }
     }
     if kind == CableKind::DirectEthernet {
         if let Ok(link) = std::fs::read_link(format!("{base}/device/subsystem")) {
@@ -768,7 +800,8 @@ fn list_raw_adapters() -> Vec<RawAdapter> {
                     index: i.index.unwrap_or(0),
                     v4: Vec::new(),
                     v6_link_local: Vec::new(),
-                    has_gateway: routed.contains(&i.name),
+                    // Android does not tell, so a network cable there counts as one to a router.
+                    has_gateway: routed.contains(&i.name) || (cfg!(target_os = "android") && i.name.starts_with("eth")),
                     manual_gateways: Vec::new(),
                     mtu: if wired { read_interface_mtu(&i.name) } else { None },
                     if_type: 0,
@@ -776,6 +809,7 @@ fn list_raw_adapters() -> Vec<RawAdapter> {
                     is_hardware: None,
                     ip_enabled: true,
                     ipv4_automatic: false,
+                    made_up_address: made_up_address(&i.name),
                     speed_mbps,
                 });
                 out.len() - 1
@@ -802,6 +836,13 @@ fn is_wifi(ad: &RawAdapter) -> bool {
         && (ad.is_hardware != Some(false) || ad.description.to_lowercase().contains("wi-fi direct"))
 }
 
+/// What makers call the hotspot of a phone, apart from `wlan1`.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+fn is_phone_hotspot(name: &str) -> bool {
+    let digit = |rest: &str| rest.starts_with(|c: char| c.is_ascii_digit());
+    name.starts_with("swlan") || name.starts_with("softap") || name.strip_prefix("ap").is_some_and(|r| digit(r) || r.starts_with("_br"))
+}
+
 #[cfg(not(target_os = "windows"))]
 fn is_wifi(ad: &RawAdapter) -> bool {
     let port = ad.description.to_lowercase();
@@ -809,6 +850,7 @@ fn is_wifi(ad: &RawAdapter) -> bool {
     let sharing = ad.name.starts_with("bridge1") && ad.v4.iter().any(|(ip, _)| ip.octets() == [192, 168, 2, 1]);
     sharing
         || ad.name.starts_with("wl")
+        || (cfg!(target_os = "android") && is_phone_hotspot(&ad.name))
         || port.contains("wi-fi")
         || port.contains("airport")
         || std::path::Path::new(&format!("/sys/class/net/{}/phy80211", ad.name)).exists()
@@ -823,6 +865,11 @@ fn is_switched_network(ad: &RawAdapter) -> bool {
 /// What an adapter is used as, or `None` if it is not used in this mode at all.
 fn role(ad: &RawAdapter, wireless: bool) -> Option<CableKind> {
     match classify_adapter(ad) {
+        // Mobile routers on USB look the same, except that they have a maker's address. Other
+        // people's devices can be behind those.
+        Some(CableKind::PhoneUsb) if ad.made_up_address == Some(false) => wireless.then_some(CableKind::HomeNetwork),
+        // The phone gives out the addresses, so it looks like a router.
+        Some(CableKind::PhoneUsb) => Some(CableKind::PhoneUsb),
         Some(_) if wireless && ad.has_gateway => Some(CableKind::HomeNetwork),
         Some(kind) => Some(kind),
         None if wireless && is_wifi(ad) => Some(CableKind::Wifi),
@@ -870,8 +917,10 @@ fn scan_adapters(adapters: Vec<RawAdapter>, wireless: bool) -> (Vec<CableInterfa
             .unwrap_or(false);
         let v4_link_local = best_v4.map(|(ip, _)| is_ipv4_link_local(&ip)).unwrap_or(false);
 
-        let eligible = (kind.is_shared() || !ad.has_gateway) && (v4_ok || v6_ok);
-        let note = if kind.is_shared() {
+        let eligible = (kind.is_shared() || kind == CableKind::PhoneUsb || !ad.has_gateway) && (v4_ok || v6_ok);
+        let note = if kind == CableKind::PhoneUsb {
+            if eligible { "USB cable, ready" } else { "Waiting for an address" }.to_string()
+        } else if kind.is_shared() {
             if eligible { "Local network, ready" } else { "Waiting for an address" }.to_string()
         } else if ad.has_gateway {
             "Goes to a router, not directly to another computer".to_string()
@@ -912,7 +961,7 @@ fn scan_adapters(adapters: Vec<RawAdapter>, wireless: bool) -> (Vec<CableInterfa
             kind,
             has_default_gateway: ad.has_gateway,
             is_link_local: v4_link_local || (!v4_ok && v6_ok),
-            fixed_address: cfg!(target_os = "windows") && !ad.ipv4_automatic && best_v4.is_some() && !v4_link_local,
+            fixed_address: cfg!(target_os = "windows") && kind != CableKind::PhoneUsb && !ad.ipv4_automatic && best_v4.is_some() && !v4_link_local,
             mtu: ad.mtu,
             speed_hint_mbps: ad.speed_mbps,
             eligible_for_binding: eligible,
@@ -928,6 +977,7 @@ fn scan_adapters(adapters: Vec<RawAdapter>, wireless: bool) -> (Vec<CableInterfa
                 (CableKind::Usb4Thunderbolt, false) => 1,
                 (CableKind::DirectEthernet, true) => 2,
                 (CableKind::UsbEthernetAdapter, true) => 3,
+                (CableKind::PhoneUsb, _) => 4,
                 (CableKind::HomeNetwork, _) => 5,
                 (CableKind::Wifi, _) => 6,
                 _ => 4,
@@ -975,6 +1025,30 @@ mod tests {
     fn automatic_ipv6_addresses_are_listed() {
         let all = if_addrs::get_if_addrs().unwrap();
         assert!(all.iter().any(|i| matches!(&i.addr, IfAddr::V6(a) if is_ipv6_link_local(&a.ip))), "{all:?}");
+    }
+
+    #[test]
+    fn a_mobile_router_on_usb_is_a_shared_network_and_a_phone_is_not() {
+        let role = |made_up_address, wireless| {
+            let ad = RawAdapter { made_up_address, has_gateway: true, if_type: 6, ..raw(if cfg!(target_os = "android") { "rndis0" } else { "Ethernet 9" }, "Remote NDIS based Internet Sharing Device") };
+            role(&ad, wireless)
+        };
+        if cfg!(any(windows, target_os = "android")) {
+            assert_eq!(role(Some(true), false), Some(CableKind::PhoneUsb));
+            assert_eq!(role(None, true), Some(CableKind::PhoneUsb));
+            assert_eq!(role(Some(false), false), None);
+            assert_eq!(role(Some(false), true), Some(CableKind::HomeNetwork));
+        }
+    }
+
+    #[test]
+    fn hotspots_of_phones_are_recognised() {
+        for name in ["swlan0", "ap0", "ap1", "ap_br_wlan0", "softap0"] {
+            assert!(is_phone_hotspot(name), "{name}");
+        }
+        for name in ["rmnet0", "apcli", "tun0", "p2p0", "eth0"] {
+            assert!(!is_phone_hotspot(name), "{name}");
+        }
     }
 
     #[test]
@@ -1040,6 +1114,9 @@ mod tests {
             ("vpn cable", "Intel(R) 82579LM Gigabit Network Connection", DirectEthernet),
         ] {
             assert_eq!(win(name, desc, 6, true), Some(kind), "{name} / {desc}");
+        }
+        for desc in ["Remote NDIS based Internet Sharing Device #2", "SAMSUNG Mobile USB Remote NDIS Network Device", "UsbNcm Host Device"] {
+            assert_eq!(win("Ethernet 9", desc, 6, true), Some(PhoneUsb), "{desc}");
         }
         // USB4 and Thunderbolt links may not count as hardware.
         for hw in [true, false] {
@@ -1246,6 +1323,7 @@ mod tests {
             is_hardware: Some(true),
             ip_enabled: true,
             ipv4_automatic: true,
+            made_up_address: None,
             speed_mbps: Some(1000),
         }
     }
@@ -1292,6 +1370,7 @@ mod tests {
                 net("WiFi", "Intel(R) Wi-Fi 6E AX211 160MHz", 71, true, true, [192, 168, 1, 20]),
                 net("LAN", "Realtek PCIe GbE Family Controller", 6, true, true, [192, 168, 2, 20]),
                 net("Ethernet 5", "USB2.0 Ethernet Adapter", 6, true, false, [192, 168, 3, 20]),
+                net("Phone", "Remote NDIS based Internet Sharing Device", 6, true, true, [192, 168, 42, 20]),
                 net("Local Area Connection* 2", "Microsoft Wi-Fi Direct Virtual Adapter #2", 71, false, false, [192, 168, 137, 1]),
                 net("vEthernet (External)", "Hyper-V Virtual Ethernet Adapter", 6, false, true, [192, 168, 4, 20]),
                 net("vEthernet (Default Switch)", "Hyper-V Virtual Ethernet Adapter #2", 6, false, false, [172, 20, 5, 1]),
@@ -1306,13 +1385,17 @@ mod tests {
             v.sort_by_key(|x| x.0.clone());
             v
         };
-        assert_eq!(used(false), [("Ethernet 5".to_string(), CableKind::UsbEthernetAdapter)]);
+        assert_eq!(
+            used(false),
+            [("Ethernet 5".to_string(), CableKind::UsbEthernetAdapter), ("Phone".to_string(), CableKind::PhoneUsb)]
+        );
         assert_eq!(
             used(true),
             [
                 ("Ethernet 5".to_string(), CableKind::UsbEthernetAdapter),
                 ("LAN".to_string(), CableKind::HomeNetwork),
                 ("Local Area Connection* 2".to_string(), CableKind::Wifi),
+                ("Phone".to_string(), CableKind::PhoneUsb),
                 ("WiFi".to_string(), CableKind::Wifi),
                 ("vEthernet (External)".to_string(), CableKind::HomeNetwork),
             ]

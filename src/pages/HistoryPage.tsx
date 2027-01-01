@@ -3,6 +3,7 @@ import { useEffect, useMemo, useState } from "react";
 import { api } from "../api";
 import { Button, Dialog, Empty } from "../components/ui";
 import { bytes, count, files, when } from "../format";
+import { here } from "../phone";
 import { useApp } from "../state";
 import type { HistoryEntry } from "../types";
 
@@ -39,7 +40,7 @@ export function HistoryPage() {
       {!settings.history_enabled && (
         <div className="notice"><span>History is off, so new transfers are not listed here.</span><Button onClick={() => go("settings")}>Open Settings</Button></div>
       )}
-      {list?.length === 0 && <Empty title="No history yet">Finished transfers are listed here. The list stays on this computer.</Empty>}
+      {list?.length === 0 && <Empty title="No history yet">Finished transfers are listed here. The list stays on {here}.</Empty>}
       {!!list?.length && shown.length === 0 && <Empty title={`Nothing matches “${query}”`} />}
       {shown.length > 0 && (
         <ul className="group history">

@@ -43,19 +43,72 @@ pub fn still_the_same(path: &Path, size: u64, modified_ms: Option<i64>) -> Resul
 
 /// Best effort: some file systems support neither.
 pub fn apply_meta(path: &Path, meta: FileMeta) {
+    if let Ok(f) = fs::OpenOptions::new().write(true).open(path) {
+        set_meta(&f, meta);
+    }
+}
+
+fn set_meta(f: &fs::File, meta: FileMeta) {
     if let Some(ms) = meta.modified_ms {
         let d = Duration::from_millis(ms.unsigned_abs());
         let t = if ms >= 0 { UNIX_EPOCH.checked_add(d) } else { UNIX_EPOCH.checked_sub(d) };
-        if let (Some(t), Ok(f)) = (t, fs::OpenOptions::new().write(true).open(path)) {
+        if let Some(t) = t {
             let _ = f.set_times(fs::FileTimes::new().set_modified(t).set_accessed(SystemTime::now()));
         }
     }
-    #[cfg(unix)]
+    // The shared storage of Android has no permissions, and trying costs time.
+    #[cfg(all(unix, not(target_os = "android")))]
     if let Some(mode) = meta.unix_mode {
         use std::os::unix::fs::PermissionsExt;
         // Plain permission bits only, and the owner can always read and write the result.
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode((mode & 0o777) | 0o600));
+        let _ = f.set_permissions(fs::Permissions::from_mode((mode & 0o777) | 0o600));
     }
+}
+
+/// Like `create_dir_all`, but quick for a folder that is already there: some systems make
+/// every attempt to create something expensive.
+pub fn make_dir(path: &Path) -> std::io::Result<()> {
+    if path.is_dir() { Ok(()) } else { fs::create_dir_all(path) }
+}
+
+/// Files up to this size are received and checked in memory and then written once, under their
+/// final name. Opening, renaming and dating a partial file takes much longer than their contents.
+pub const SMALL_FILE: u64 = 2 * 1024 * 1024;
+
+/// Save a small file that arrived completely. Never destroys an existing file, unless the policy is
+/// Replace. `None` means the policy is Skip and the name is taken.
+pub fn save_small(data: &[u8], part: &Path, final_path: &Path, policy: DuplicatePolicy, meta: FileMeta) -> Result<Option<PathBuf>> {
+    use std::io::Write;
+    if policy == DuplicatePolicy::Replace && final_path.symlink_metadata().is_ok() {
+        // The old contents must stay until the new ones are complete.
+        fs::write(part, data)?;
+        let saved = publish(part, final_path, policy)?;
+        if let Some(p) = &saved {
+            apply_meta(p, meta);
+        }
+        return Ok(saved);
+    }
+    for n in 0..10_000 {
+        let target = if n == 0 { final_path.to_path_buf() } else { numbered(final_path, n) };
+        match fs::OpenOptions::new().write(true).create_new(true).open(&target) {
+            Ok(mut f) => {
+                if let Err(e) = f.write_all(data) {
+                    drop(f);
+                    let _ = fs::remove_file(&target);
+                    return Err(e.into());
+                }
+                set_meta(&f, meta);
+                return Ok(Some(target));
+            }
+            Err(_) if target.symlink_metadata().is_ok() => {
+                if policy == DuplicatePolicy::Skip {
+                    return Ok(None);
+                }
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Err(WireLinkError::Protocol("Too many files with this name already exist.".into()))
 }
 
 /// The partial file for one source file. Its name depends on who sends it and on the source's size
@@ -267,6 +320,26 @@ mod tests {
         put("4");
         assert_eq!(publish(&part, &f, DuplicatePolicy::Replace).unwrap(), Some(f.clone()));
         assert_eq!(fs::read_to_string(&f).unwrap(), "4");
+        let _ = fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn small_files_follow_the_same_policy_and_keep_their_date() {
+        let d = dir("small");
+        let (part, f) = (d.join("p"), d.join("a.txt"));
+        let meta = FileMeta { modified_ms: Some(1_000_000_000_000), unix_mode: None };
+        let save = |t: &str, p| save_small(t.as_bytes(), &part, &f, p, meta).unwrap();
+        let read = |n: &str| fs::read_to_string(d.join(n)).unwrap();
+        assert_eq!(save("1", DuplicatePolicy::Rename), Some(f.clone()));
+        assert_eq!(save("2", DuplicatePolicy::Skip), None);
+        assert_eq!(read("a.txt"), "1");
+        assert_eq!(save("3", DuplicatePolicy::Rename), Some(d.join("a (1).txt")));
+        assert_eq!(save("4", DuplicatePolicy::Replace), Some(f.clone()));
+        assert_eq!((read("a.txt"), read("a (1).txt")), ("4".into(), "3".into()));
+        for n in ["a.txt", "a (1).txt"] {
+            assert_eq!(read_meta(&fs::metadata(d.join(n)).unwrap()).modified_ms, meta.modified_ms, "{n}");
+        }
+        assert!(!part.exists());
         let _ = fs::remove_dir_all(d);
     }
 

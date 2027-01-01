@@ -3,15 +3,18 @@ import { Component, useEffect, useRef, useState, type ReactNode } from "react";
 import { onFileDrop } from "./api";
 import { Loader, LogoMark } from "./components/Logo";
 import { Button, Toasts } from "./components/ui";
+import { FolderDialog } from "./dialogs/FolderDialog";
 import { IncomingDialog } from "./dialogs/IncomingDialog";
 import { OutboxDialog } from "./dialogs/OutboxDialog";
 import { PairingDialog } from "./dialogs/PairingDialog";
+import { AccessPage, accessDone } from "./pages/AccessPage";
 import { ComputersPage } from "./pages/ComputersPage";
 import { FilesPage } from "./pages/FilesPage";
 import { HistoryPage } from "./pages/HistoryPage";
 import { SettingsPage } from "./pages/SettingsPage";
 import { TransferPage } from "./pages/TransferPage";
 import { WelcomePage } from "./pages/WelcomePage";
+import { isPhone, useBack, usePhoneStatus } from "./phone";
 import { AppProvider, useApp, type Page } from "./state";
 import { loadAccent, loadTheme, saveAndApply, type ThemeChoice } from "./theme";
 
@@ -48,6 +51,13 @@ function Shell() {
   const { page, go, settings, peers, transfers, update } = useApp();
   const main = useRef<HTMLElement>(null);
   const [theme, setTheme] = useState(loadTheme);
+  const phone = usePhoneStatus();
+  const [allowed, setAllowed] = useState(accessDone);
+  useBack(0, () => {
+    if (!settings.onboarded || page === "transfer") return false;
+    go("transfer");
+    return true;
+  });
   useEffect(() => {
     main.current?.scrollTo(0, 0);
   }, [page]);
@@ -56,6 +66,10 @@ function Shell() {
   const running = transfers.filter((t) => ["active", "preparing", "awaiting_approval", "queued", "waiting_for_peer"].includes(t.state)).length;
   const badge = (p: Page) => (p === "computers" ? strangers : p === "transfer" ? running : p === "settings" && update ? 1 : 0);
 
+  // Without access to the files nothing works, also when it was taken away later.
+  if (isPhone && (!phone?.files || !allowed)) {
+    return <>{phone && <AccessPage status={phone} onDone={() => setAllowed(true)} />}<Toasts /></>;
+  }
   return (
     <>
       {!settings.onboarded ? <WelcomePage /> : (
@@ -71,13 +85,13 @@ function Shell() {
                 </button>
               ))}
             </nav>
-            <div className="theme-switch" role="group" aria-label="Theme">
+            {!isPhone && <div className="theme-switch" role="group" aria-label="Theme">
               {THEMES.map(({ id, name, icon: Icon }) => (
                 <button key={id} type="button" title={name} aria-label={name} aria-pressed={theme === id} onClick={() => { setTheme(id); saveAndApply(id, loadAccent()); }}>
                   <Icon size={16} aria-hidden />
                 </button>
               ))}
-            </div>
+            </div>}
           </aside>
           <main ref={main}>
             <div className="content">
@@ -93,6 +107,7 @@ function Shell() {
       )}
       <OutboxDialog />
       <PairingDialog />
+      <FolderDialog />
       <IncomingDialog />
       <Toasts />
     </>

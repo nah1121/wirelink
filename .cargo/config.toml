@@ -1,0 +1,8 @@
+# Added to the WebView code that wry generates for Android. Explained in MainActivity.pageGone.
+[env]
+WRY_RUSTWEBVIEWCLIENT_CLASS_EXTENSION = """
+    override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
+        (view.context as? MainActivity)?.pageGone()
+        return true
+    }
+"""

@@ -4,6 +4,7 @@ import {
 import { useEffect, useRef, useState } from "react";
 import { api } from "../api";
 import { bytes, count, files, timeLeft, when } from "../format";
+import { here } from "../phone";
 import { useApp } from "../state";
 import type { Batch, FileItem } from "../types";
 import { Button, Dialog } from "./ui";
@@ -11,7 +12,7 @@ import { Button, Dialog } from "./ui";
 const PAGE = 100;
 const RUNNING = ["preparing", "queued", "awaiting_approval", "active", "waiting_for_peer", "paused"];
 
-function status(b: Batch): { text: string; tone: "" | "good" | "warn" | "bad" } {
+function status(b: Batch, autoResume: boolean): { text: string; tone: "" | "good" | "warn" | "bad" } {
   const send = b.direction === "send";
   const bad = b.files_failed + b.problem_count;
   switch (b.state) {
@@ -22,10 +23,10 @@ function status(b: Batch): { text: string; tone: "" | "good" | "warn" | "bad" } 
     case "awaiting_approval":
       return { text: `Waiting for someone to accept on ${b.peer_name}`, tone: "warn" };
     case "active":
-      return { text: b.eta_secs === null ? (send ? "Sending" : "Receiving") : timeLeft(b.eta_secs), tone: "" };
+      return { text: b.eta_secs === null ? `${send ? "Sending" : "Receiving"}, working out the time left` : timeLeft(b.eta_secs), tone: "" };
     case "waiting_for_peer":
       if (b.local && b.done_bytes === 0 && b.files_done === 0) return { text: `Goes by itself when ${b.peer_name} is connected`, tone: "warn" };
-      return { text: `Connection lost. Continues by itself when ${b.peer_name} is back.`, tone: "warn" };
+      return { text: `Connection lost. ${send ? `Waiting for ${b.peer_name}.` : autoResume ? `Continues by itself when ${b.peer_name} is back.` : `You can resume it when ${b.peer_name} is back.`}`, tone: "warn" };
     case "paused":
       return { text: b.note ?? (b.stopped_by_peer ? `Paused on ${b.peer_name}` : "Paused"), tone: "warn" };
     case "completed":
@@ -46,12 +47,12 @@ function status(b: Batch): { text: string; tone: "" | "good" | "warn" | "bad" } 
 }
 
 export function TransferCard({ b }: { b: Batch }) {
-  const { fail } = useApp();
+  const { fail, settings } = useApp();
   const [open, setOpen] = useState(false);
   const [asking, setAsking] = useState(false);
   const [busy, setBusy] = useState(false);
   const running = RUNNING.includes(b.state);
-  const s = status(b);
+  const s = status(b, settings.auto_resume);
   const percent = b.total_bytes > 0 ? Math.min(100, (b.done_bytes / b.total_bytes) * 100) : b.state === "completed" ? 100 : 0;
 
   const act = (f: () => Promise<unknown>) => () => {
@@ -69,7 +70,7 @@ export function TransferCard({ b }: { b: Batch }) {
   return (
     <li className={`card ${b.state}`}>
       <div className="card-main">
-        <span className={`way ${b.direction}`} title={b.direction === "send" ? "Sent from this computer" : "Received on this computer"}>
+        <span className={`way ${b.direction}`} title={b.direction === "send" ? `Sent from ${here}` : `Received on ${here}`}>
           {b.direction === "send" ? <ArrowUp size={18} aria-label="Send" /> : <ArrowDown size={18} aria-label="Receive" />}
         </span>
         <div className="card-text">

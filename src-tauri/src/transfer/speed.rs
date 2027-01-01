@@ -72,7 +72,7 @@ async fn stage_speeds() {
             let cc = DeviceIdentity::build_client_config_with(&me, &me.fingerprint_sha256).unwrap();
             let c = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
             let (s, _) = l.accept().await.unwrap();
-            let (c, s) = (crate::protocol::wire(c), crate::protocol::wire(s));
+            let (c, s) = (crate::protocol::wire(c, Default::default()), crate::protocol::wire(s, Default::default()));
             let (sc, data, n) = (sc.clone(), data.clone(), N / CHUNK / streams);
             if tls {
                 set.spawn(async move { get(tokio_rustls::TlsAcceptor::from(sc).accept(s).await.unwrap(), n).await });

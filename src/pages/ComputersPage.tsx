@@ -1,9 +1,10 @@
-import { Laptop } from "lucide-react";
+import { Laptop, Smartphone } from "lucide-react";
 import { useState } from "react";
 import { api } from "../api";
 import { FixedAddress, PeerProblem } from "../components/PeerProblem";
 import { Button, Dialog, Empty, Toggle } from "../components/ui";
 import { cableName, linkSpeed, osName, when } from "../format";
+import { Here, here, isPhone } from "../phone";
 import { useApp } from "../state";
 import type { Device, Peer } from "../types";
 
@@ -37,7 +38,7 @@ export function ComputersPage() {
         </section>
       )}
       <section>
-        <h2>{wireless ? "Connections of this computer" : "Cables on this computer"}</h2>
+        <h2>{wireless ? `Connections of ${here}` : `Cables on ${here}`}</h2>
         {diag && diag.active_interfaces.length > 0 ? (
           <div className="group">
             {diag.active_interfaces.map((a) => (
@@ -49,14 +50,16 @@ export function ComputersPage() {
                   </small>
                 </div>
                 <span className={`tone ${a.eligible_for_binding ? "good" : ""}`}>
-                  {a.eligible_for_binding ? "Used by WireLink" : a.has_default_gateway ? "Goes to a router" : "Getting ready"}
+                  {a.eligible_for_binding ? "Used by WireLink" : a.kind === "phone_usb" ? "Getting ready" : a.has_default_gateway ? "Goes to a router" : "Getting ready"}
                 </span>
               </div>
             ))}
           </div>
         ) : (
           <Empty title={wireless ? "Not connected" : "No cable connected"}>
-            {wireless ? "Connect to a Wi-Fi network or a router." : "Use a network cable, a USB network adapter, or a USB4 or Thunderbolt cable. Charging cables carry no data between computers."}
+            {wireless ? "Connect to a Wi-Fi network or a router." 
+              : isPhone ? "Connect this device to the computer with a USB cable and turn on USB tethering in Android's settings."
+              : "Use a network cable, a USB network adapter, or a USB4 or Thunderbolt cable. Charging cables carry no data between computers."}
           </Empty>
         )}
       </section>
@@ -82,7 +85,7 @@ function FindByAddress() {
       >
         <label className="row-text" htmlFor="address">
           <span>Not in the list? Enter its address</span>
-          <small>{mine.length > 0 ? `This computer's address is ${mine.join(" or ")}` : "This computer has no address yet"}</small>
+          <small>{mine.length > 0 ? `The address of ${here} is ${mine.join(" or ")}` : `${Here} has no address yet`}</small>
         </label>
         <div className="row-actions">
           <input id="address" type="text" inputMode="decimal" placeholder="192.168.1.20" value={address} onChange={(e) => setAddress(e.target.value)} />
@@ -98,7 +101,7 @@ function Stranger({ p }: { p: Peer }) {
   return (
     <li className="card">
       <div className="card-main">
-        <span className="way"><Laptop size={18} aria-hidden /></span>
+        <span className="way">{p.os === "android" ? <Smartphone size={18} aria-hidden /> : <Laptop size={18} aria-hidden />}</span>
         <div className="card-text">
           <div className="card-title"><strong>{p.device_name}</strong><small>{[osName(p.os), cableName[p.cable_kind]].filter(Boolean).join(", ")}</small></div>
           <div className="card-line">
@@ -126,7 +129,7 @@ function Paired({ d, online }: { d: Device; online: Peer | null }) {
   return (
     <li className="card">
       <div className="card-main">
-        <span className={`way ${online ? "receive" : ""}`}><Laptop size={18} aria-hidden /></span>
+        <span className={`way ${online ? "receive" : ""}`}>{d.os === "android" ? <Smartphone size={18} aria-hidden /> : <Laptop size={18} aria-hidden />}</span>
         <div className="card-text">
           <div className="card-title"><strong>{name}</strong><small>{osName(d.os)}</small></div>
           <div className="card-line">

@@ -156,6 +156,7 @@ mod tests {
             is_hardware: Some(true),
             ip_enabled: true,
             ipv4_automatic: manual.is_empty(),
+            made_up_address: None,
             speed_mbps: Some(100),
         }
     }

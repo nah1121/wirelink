@@ -1,7 +1,7 @@
 [package]
 name = "wirelink"
-version = "0.3.1"
-description = "Move files between two computers over a cable or your own network"
+version = "0.4.0"
+description = "Move files between computers and Android devices over a cable or your own network"
 authors = ["WireLink"]
 license = "PolyForm-Noncommercial-1.0.0"
 repository = "https://github.com/nah1121/wirelink"
@@ -15,11 +15,9 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-tauri = { version = "2", features = ["tray-icon", "image-png"] }
+tauri = "2"
 tauri-plugin-dialog = "2"
 tauri-plugin-opener = "2"
-# Message boxes before the window exists; same version the dialog plugin uses.
-rfd = { version = "0.18", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["full"] }
@@ -42,6 +40,9 @@ walkdir = "2"
 sysinfo = "0.33"
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
+# Message boxes before the window exists; same version the dialog plugin uses.
+rfd = { version = "0.18", default-features = false }
 tauri-plugin-notification = "2"
 tauri-plugin-autostart = "2"
 tauri-plugin-single-instance = "2"
@@ -50,5 +51,12 @@ tauri-plugin-updater = "2"
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+# Calls into the Kotlin half of the app. The versions are the ones Tauri uses.
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21"
+ndk-context = "0.1"
+
 [target.'cfg(windows)'.dependencies]
+# The version the notification plugin uses.
+notify-rust = "4"
 windows-sys = { version = "0.59", features = ["Win32_NetworkManagement_IpHelper", "Win32_Networking_WinSock", "Win32_Foundation", "Win32_NetworkManagement_Ndis", "Win32_Storage_FileSystem", "Win32_System_Power"] }

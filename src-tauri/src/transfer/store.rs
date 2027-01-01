@@ -5,6 +5,7 @@ use crate::config::{lock, write_atomic};
 use crate::error::{Result, WireLinkError};
 use crate::network::discovery::now_epoch;
 use crate::protocol::frames::BatchInfo;
+use crate::transfer::eta::{Costs, Eta};
 use crate::transfer::history::History;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -135,6 +136,9 @@ pub struct Batch {
     pub file_count: u32,
     pub total_bytes: u64,
     pub attempt: u32,
+    /// See `BatchInfo`.
+    #[serde(default)]
+    pub interruptions: u32,
     pub state: BatchState,
     #[serde(default)]
     pub note: Option<String>,
@@ -160,6 +164,8 @@ pub struct Batch {
 struct Runtime {
     index: HashMap<String, usize>,
     next: usize,
+    /// The same, but for a worker that leaves big files alone.
+    next_small: usize,
     done: u32,
     failed: u32,
     skipped: u32,
@@ -167,7 +173,13 @@ struct Runtime {
     /// Sum of all file sizes on the list.
     listed: u64,
     moved: u64,
+    /// Like `moved`, but never set back while the batch runs.
+    carried: u64,
     speed: f64,
+    eta: Eta,
+    /// Seconds left, and how many files were settled when that was worked out.
+    left: Option<u64>,
+    counted: u32,
     current: String,
     /// Live tasks working on this batch.
     active: u32,
@@ -254,6 +266,7 @@ impl Batch {
             file_count: 0,
             total_bytes: 0,
             attempt: 0,
+            interruptions: 0,
             state: BatchState::Preparing,
             note: None,
             stopped_by_peer: false,
@@ -295,13 +308,14 @@ impl Batch {
             file_count: self.file_count,
             total_bytes: self.total_bytes,
             attempt: self.attempt,
+            interruptions: self.interruptions,
         }
     }
 
     /// Rebuild counters and the id index, e.g. after loading from disk.
     fn reindex(&mut self) {
-        let (stop, active) = (self.rt.stop.clone(), self.rt.active);
-        self.rt = Runtime { stop, active, ..Runtime::default() };
+        let (stop, active, carried) = (self.rt.stop.clone(), self.rt.active, self.rt.carried);
+        self.rt = Runtime { stop, active, carried, ..Runtime::default() };
         for i in 0..self.files.len() {
             self.rt.index.insert(self.files[i].id.clone(), i);
             self.count(i, true);
@@ -348,6 +362,8 @@ impl Batch {
         if s != BatchState::Active {
             self.rt.speed = 0.0;
             self.rt.moved = 0;
+            self.rt.eta = Eta::default();
+            self.rt.left = None;
         }
     }
 
@@ -370,7 +386,6 @@ impl Batch {
         use BatchState::*;
         let total = self.total_bytes.max(self.rt.bytes);
         let speed = self.rt.speed as u64;
-        let eta = (self.state == Active && speed > 1024).then(|| (total - self.rt.bytes) / speed);
         BatchView {
             id: self.id.clone(),
             direction: self.direction,
@@ -388,7 +403,7 @@ impl Batch {
             total_bytes: total,
             done_bytes: self.rt.bytes,
             speed,
-            eta_secs: eta,
+            eta_secs: self.rt.left.filter(|_| self.state == Active),
             current_file: self.rt.current.clone(),
             problems: self.problems.iter().take(50).cloned().collect(),
             problem_count: self.problems.len() as u32,
@@ -411,6 +426,8 @@ impl Batch {
 struct Inner {
     /// Oldest first.
     batches: Vec<Batch>,
+    /// How long things took with each computer lately.
+    costs: HashMap<String, Costs>,
 }
 
 impl Inner {
@@ -655,13 +672,17 @@ impl Store {
         });
     }
 
-    /// The next file to work on, marked as active.
-    pub fn next_file(&self, id: &str) -> Option<FileItem> {
+    /// The next file to work on, marked as active. `below`: only files smaller than this.
+    pub fn next_file(&self, id: &str, below: Option<u64>) -> Option<FileItem> {
         self.with(id, |b| {
-            while b.rt.next < b.files.len() {
-                let i = b.rt.next;
-                b.rt.next += 1;
-                if b.files[i].state == FileState::Queued {
+            loop {
+                let at = if below.is_some() { &mut b.rt.next_small } else { &mut b.rt.next };
+                let i = *at;
+                if i >= b.files.len() {
+                    break;
+                }
+                *at += 1;
+                if b.files[i].state == FileState::Queued && below.is_none_or(|most| b.files[i].size < most) {
                     b.edit(i, |f| f.state = FileState::Active);
                     if !b.files[i].is_dir {
                         b.rt.current = b.files[i].rel.clone();
@@ -682,7 +703,7 @@ impl Store {
                     b.edit(i, |f| f.state = FileState::Queued);
                 }
             }
-            b.rt.next = 0;
+            (b.rt.next, b.rt.next_small) = (0, 0);
         });
     }
 
@@ -702,6 +723,7 @@ impl Store {
             if let Some(&i) = b.rt.index.get(file_id) {
                 b.edit(i, |f| f.done_bytes = bytes);
                 b.rt.moved += moved;
+                b.rt.carried += moved;
                 b.rt.last_activity = Some(Instant::now());
             }
         });
@@ -854,7 +876,7 @@ impl Store {
             if b.local && !b.problems.is_empty() {
                 b.planned = false;
             }
-            b.rt.next = 0;
+            (b.rt.next, b.rt.next_small) = (0, 0);
             b.attempt += u32::from(asked);
             b.note = None;
             b.stopped_by_peer = false;
@@ -874,6 +896,40 @@ impl Store {
                 b.peer_fp.eq_ignore_ascii_case(fp) && (b.wire_id == wire_id || b.rt.index.contains_key(wire_id))
             })
             .map(|b| b.id.clone())
+    }
+
+    /// Changes whenever bytes moved.
+    pub fn carried(&self, id: &str) -> u64 {
+        self.get(id, |b| b.rt.carried).unwrap_or(0)
+    }
+
+    /// Something of this batch is across, so it was accepted.
+    pub fn under_way(&self, id: &str) -> bool {
+        self.get(id, |b| b.rt.bytes > 0 || b.settled() > 0).unwrap_or(false)
+    }
+
+    pub fn count_interruption(&self, id: &str) {
+        self.with(id, |b| {
+            b.interruptions += 1;
+            b.rt.save_now = true;
+        });
+    }
+
+    /// The sender comes back after a lost connection. True if a person has to press Resume first;
+    /// `auto`: nobody has to.
+    pub fn must_ask_to_go_on(&self, id: &str, info: &BatchInfo, auto: bool) -> bool {
+        self.with(id, |b| {
+            if info.interruptions <= b.interruptions {
+                return false;
+            }
+            if auto || b.restarted_by(info) {
+                b.interruptions = info.interruptions;
+                return false;
+            }
+            // Stopped already, or only the last answer got lost.
+            !(b.state == BatchState::Paused || b.state.is_finished() || b.settled() >= b.file_count)
+        })
+        .unwrap_or(false)
     }
 
     /// Check an incoming file against what the user accepted for this batch.
@@ -969,6 +1025,7 @@ impl Store {
         b.local = false;
         b.planned = true;
         b.attempt = info.attempt;
+        b.interruptions = info.interruptions;
         b.file_count = info.file_count.max(1);
         b.total_bytes = info.total_bytes;
         b.state = BatchState::Active;
@@ -1075,7 +1132,8 @@ impl Store {
     pub fn tick(&self, dt: Duration) {
         let mut over = Vec::new();
         let mut g = lock(&self.inner);
-        for b in &mut g.batches {
+        let Inner { batches, costs } = &mut *g;
+        for b in batches {
             if b.old_sender
                 && b.state == BatchState::WaitingForPeer
                 && b.rt.active == 0
@@ -1088,6 +1146,14 @@ impl Store {
                 continue;
             }
             let now = b.rt.moved as f64 / dt.as_secs_f64().max(0.001);
+            let settled = b.settled() + b.rt.failed;
+            let files = settled.saturating_sub(std::mem::replace(&mut b.rt.counted, settled));
+            let (bytes_left, files_left) = (b.total_bytes.saturating_sub(b.rt.bytes), b.file_count.saturating_sub(settled));
+            b.rt.eta.expect(costs.get(&b.peer_id));
+            b.rt.left = b.rt.eta.tick(dt.as_secs_f64(), b.rt.moved, files, bytes_left, files_left);
+            if let Some(c) = b.rt.eta.learned() {
+                costs.insert(b.peer_id.clone(), c);
+            }
             b.rt.moved = 0;
             b.rt.speed = if b.rt.speed == 0.0 { now } else { b.rt.speed * 0.85 + now * 0.15 };
             let quiet = b.rt.last_activity.map_or(true, |t| t.elapsed() > Duration::from_secs(4));
@@ -1140,6 +1206,22 @@ impl Store {
     }
 }
 
+/// Title and text of the notification for a change of state.
+pub fn message(b: &BatchView) -> Option<(&'static str, String)> {
+    let what = if b.file_count > 1 { format!("{} ({} files)", b.label, b.file_count) } else { b.label.clone() };
+    let send = b.direction == TransferDirection::Send;
+    Some(match b.state {
+        BatchState::Completed if send => ("Sent", format!("{what} to {}", b.peer_name)),
+        BatchState::Completed => ("Received", format!("{what} from {}", b.peer_name)),
+        BatchState::Partial => ("Some files were not copied", format!("{what}. Open WireLink to see which ones.")),
+        BatchState::Declined => ("Not accepted", format!("{} did not accept {what}.", b.peer_name)),
+        BatchState::Failed => ("Transfer failed", format!("{what}. {}", b.note.clone().unwrap_or_default())),
+        // Paused by itself, e.g. because a disk is full. A person's pause has no note.
+        BatchState::Paused => ("Transfer paused", format!("{what}. {}", b.note.clone()?)),
+        _ => return None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1156,7 +1238,7 @@ mod tests {
     }
 
     fn info(count: u32, bytes: u64, attempt: u32) -> BatchInfo {
-        BatchInfo { id: "w".into(), label: "x".into(), file_count: count, total_bytes: bytes, attempt }
+        BatchInfo { id: "w".into(), label: "x".into(), file_count: count, total_bytes: bytes, attempt, interruptions: 0 }
     }
 
     #[test]
@@ -1168,11 +1250,11 @@ mod tests {
         let run = s.begin_run(&id).unwrap();
         assert!(s.begin_run(&id).is_none(), "only one driver");
         s.set_state(&id, BatchState::Active, None);
-        let f = s.next_file(&id).unwrap();
+        let f = s.next_file(&id, None).unwrap();
         s.file_done(&id, &f.id, None);
-        let f = s.next_file(&id).unwrap();
+        let f = s.next_file(&id, None).unwrap();
         s.file_failed(&id, &f.id, "no".into());
-        let f = s.next_file(&id).unwrap();
+        let f = s.next_file(&id, None).unwrap();
         s.file_done(&id, &f.id, None);
         s.finish(&id, None);
         drop(run);
@@ -1181,8 +1263,8 @@ mod tests {
         assert!(v.can_retry);
         // Retry only does the failed file again, on the same card.
         assert!(s.rearm(&id, true));
-        assert_eq!(s.next_file(&id).unwrap().id, s.files(&id, false, 1, 1).unwrap().files[0].id);
-        assert!(s.next_file(&id).is_none());
+        assert_eq!(s.next_file(&id, None).unwrap().id, s.files(&id, false, 1, 1).unwrap().files[0].id);
+        assert!(s.next_file(&id, None).is_none());
         assert_eq!(s.views().len(), 1);
     }
 
@@ -1308,9 +1390,9 @@ mod tests {
         b.problems = vec!["locked folder".into()];
         let id = b.id.clone();
         s.add(b);
-        let done = s.next_file(&id).unwrap();
+        let done = s.next_file(&id, None).unwrap();
         s.file_done(&id, &done.id, None);
-        let f = s.next_file(&id).unwrap();
+        let f = s.next_file(&id, None).unwrap();
         s.file_done(&id, &f.id, None);
         s.finish(&id, None);
         assert_eq!(s.views()[0].state, BatchState::Partial);
@@ -1318,8 +1400,8 @@ mod tests {
         assert_eq!(s.get(&id, |b| b.planned), Some(false));
         let found = (0..3).map(|i| FileItem::new(format!("f{i}"), format!("/s/f{i}"), 10)).collect();
         s.set_plan(&id, found, vec![]);
-        assert_eq!(s.next_file(&id).unwrap().rel, "f2", "only what is new");
-        assert!(s.next_file(&id).is_none());
+        assert_eq!(s.next_file(&id, None).unwrap().rel, "f2", "only what is new");
+        assert!(s.next_file(&id, None).is_none());
     }
 
     #[test]
@@ -1342,9 +1424,9 @@ mod tests {
         let (ia, ib) = (a.id.clone(), b.id.clone());
         s.add(a);
         s.add(b);
-        let f = s.next_file(&ia).unwrap();
+        let f = s.next_file(&ia, None).unwrap();
         s.file_done(&ia, &f.id, None);
-        s.next_file(&ia).unwrap();
+        s.next_file(&ia, None).unwrap();
         s.persist(true);
         s.stop(&ib, true, false, None);
         s.persist(true);
@@ -1354,8 +1436,26 @@ mod tests {
         assert_eq!(v.len(), 1, "the cancelled one is gone");
         assert_eq!((v[0].state, v[0].files_done), (BatchState::Paused, 1));
         assert!(r.rearm(&ia, true));
-        assert_eq!(r.next_file(&ia).unwrap().rel, "f1", "the interrupted file is done again");
+        assert_eq!(r.next_file(&ia, None).unwrap().rel, "f1", "the interrupted file is done again");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn small_files_do_not_wait_behind_big_ones() {
+        let s = Store::new(None, None);
+        let mut b = batch(0);
+        let id = b.id.clone();
+        for (n, size) in [("big1", 100), ("big2", 100), ("s1", 1), ("s2", 1)] {
+            b.push(FileItem::new(n.into(), n.into(), size));
+        }
+        s.add(b);
+        let next = |below| s.next_file(&id, below).map(|f| f.rel);
+        assert_eq!(next(None).as_deref(), Some("big1"));
+        assert_eq!(next(Some(50)).as_deref(), Some("s1"));
+        assert_eq!(next(Some(50)).as_deref(), Some("s2"));
+        assert_eq!(next(Some(50)), None);
+        assert_eq!(next(None).as_deref(), Some("big2"));
+        assert_eq!(next(None), None, "nothing twice");
     }
 
     #[test]
@@ -1365,7 +1465,7 @@ mod tests {
         let id = b.id.clone();
         s.add(b);
         let t = Instant::now();
-        while let Some(f) = s.next_file(&id) {
+        while let Some(f) = s.next_file(&id, None) {
             s.progress(&id, &f.id, 10, 10);
             s.file_done(&id, &f.id, None);
         }

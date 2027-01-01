@@ -1,7 +1,7 @@
 /* Mirrors what the Rust side sends. Times are Unix seconds. */
 
 export type Reachability = "unknown" | "reachable" | "refused" | "timed_out" | "unreachable";
-export type CableKind = "usb4_thunderbolt" | "direct_ethernet" | "usb_ethernet_adapter" | "unknown_wired" | "home_network" | "wifi";
+export type CableKind = "usb4_thunderbolt" | "direct_ethernet" | "usb_ethernet_adapter" | "unknown_wired" | "phone_usb" | "home_network" | "wifi";
 export type LinkMode = "wired" | "wireless";
 export type DuplicatePolicy = "rename" | "replace" | "skip";
 
@@ -36,6 +36,7 @@ export interface Settings {
   download_dir: string;
   auto_accept: boolean;
   duplicate_policy: DuplicatePolicy;
+  auto_resume: boolean;
   history_enabled: boolean;
   start_with_windows: boolean;
   close_to_tray: boolean;
@@ -176,6 +177,7 @@ export interface Snapshot {
   transfers: Batch[];
   requests: IncomingRequest[];
   texts: ReceivedText[];
+  pairing: PairingView | null;
   notes: string[];
 }
 

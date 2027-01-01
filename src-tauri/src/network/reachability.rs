@@ -17,7 +17,7 @@ use tokio::time::{interval, timeout, Duration, MissedTickBehavior};
 /// Connections tried at the same time. One silent computer must not delay the others.
 const MAX_PARALLEL_PROBES: usize = 8;
 
-async fn probe(ip: &str, port: u16) -> Reachability {
+pub(crate) async fn probe(ip: &str, port: u16) -> Reachability {
     let Ok(addr) = peer_socket_addr(ip, port) else {
         return Reachability::Unreachable;
     };

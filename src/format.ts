@@ -16,11 +16,14 @@ export const count = (n: number) => n.toLocaleString();
 export const files = (n: number) => (n === 1 ? "1 file" : `${count(n)} files`);
 
 export function timeLeft(s: number): string {
-  if (s < 5) return "a few seconds left";
-  if (s < 60) return `${Math.ceil(s / 5) * 5} seconds left`;
-  if (s < 3600) return `${Math.ceil(s / 60)} min left`;
-  const h = Math.floor(s / 3600);
-  return `${h} h ${Math.round((s - h * 3600) / 60)} min left`;
+  // The further away, the rougher: an estimate that changes every second looks wrong even if it is not.
+  if (s < 8) return "A few seconds left";
+  if (s <= 55) return `About ${Math.ceil(s / 5) * 5} seconds left`;
+  const min = s < 600 ? Math.ceil(s / 60) : Math.ceil(s / 300) * 5;
+  if (min < 60) return `About ${min} min left`;
+  if (min >= 24 * 60) return "More than a day left";
+  const [h, m] = [Math.floor(min / 60), min % 60];
+  return `About ${h} h${m ? ` ${m} min` : ""} left`;
 }
 
 export function when(epoch: number): string {
@@ -36,7 +39,7 @@ export function when(epoch: number): string {
 }
 
 export function osName(os: string): string {
-  return { windows: "Windows", macos: "macOS", linux: "Linux" }[os] ?? "";
+  return { windows: "Windows", macos: "macOS", linux: "Linux", android: "Android" }[os] ?? "";
 }
 
 export const cableName = {
@@ -44,6 +47,7 @@ export const cableName = {
   direct_ethernet: "Ethernet cable",
   usb_ethernet_adapter: "USB network adapter",
   unknown_wired: "Cable",
+  phone_usb: "USB cable",
   home_network: "Network cable to the router",
   wifi: "Wi-Fi",
 } as const;

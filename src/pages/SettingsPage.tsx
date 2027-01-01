@@ -3,9 +3,11 @@ import { api, on, pickFolder, pickReportPath } from "../api";
 import { ModeSwitch } from "../components/ModeSwitch";
 import { Button, Dialog, Row, Toggle } from "../components/ui";
 import { bytes, files } from "../format";
+import { Here, here, isPhone, usePhoneStatus } from "../phone";
 import { useApp } from "../state";
-import { loadAccent, loadTheme, saveAndApply, type AccentChoice } from "../theme";
+import { loadAccent, loadTheme, saveAndApply, type AccentChoice, type ThemeChoice } from "../theme";
 import type { Amount, DuplicatePolicy, Settings } from "../types";
+import { Select } from "../components/Select";
 
 const ACCENTS: { id: AccentChoice; name: string }[] = [
   { id: "sky", name: "Blue" }, { id: "green", name: "Green" }, { id: "violet", name: "Violet" }, { id: "orange", name: "Orange" },
@@ -28,7 +30,7 @@ export function SettingsPage() {
       <header className="page-head"><h1>Settings</h1></header>
 
       <section>
-        <h2>This computer</h2>
+        <h2>{Here}</h2>
         <div className="group">
           <form className="row" onSubmit={(e) => { e.preventDefault(); void save({ device_name: name }).then(() => say("Name saved.")); }}>
             <label className="row-text" htmlFor="pcname"><span>Name</span><small>Shown on the other computers</small></label>
@@ -56,7 +58,8 @@ export function SettingsPage() {
           <div className="group">
             <Toggle
               label="Let new computers find this one"
-              hint="Off hides the name of this computer from others on the network and refuses pairing there. Paired computers still find it. Turn this off on public Wi-Fi."
+              hint={isPhone ? "Only while WireLink is on the screen. Paired computers always find it. Turn this off on public Wi-Fi."
+                : "Off hides its name from others on the network and refuses pairing there. Paired computers still find it. Turn this off on public Wi-Fi."}
               on={s.discoverable}
               onChange={(v) => save({ discoverable: v })}
             />
@@ -68,13 +71,25 @@ export function SettingsPage() {
         <h2>Receiving</h2>
         <div className="group">
           <Toggle label="Accept files from every paired computer without asking" on={s.auto_accept} onChange={(v) => save({ auto_accept: v })} />
+          <Toggle
+            label="Resume by itself after an interruption"
+            hint={s.auto_resume ? "When the cable is pulled or the Wi-Fi drops, receiving goes on as soon as the connection is back"
+              : "When the cable is pulled or the Wi-Fi drops, receiving stays paused until someone presses Resume"}
+            on={s.auto_resume}
+            onChange={(v) => save({ auto_resume: v })}
+          />
           <div className="row">
-            <label className="row-text" htmlFor="dup"><span>If a file already exists</span></label>
-            <select id="dup" value={s.duplicate_policy} onChange={(e) => save({ duplicate_policy: e.target.value as DuplicatePolicy })}>
-              <option value="rename">Keep both</option>
-              <option value="replace">Replace it</option>
-              <option value="skip">Skip the new one</option>
-            </select>
+            <span className="row-text"><span>If a file already exists</span></span>
+            <Select<DuplicatePolicy>
+              label="If a file already exists"
+              value={s.duplicate_policy}
+              onChange={(v) => save({ duplicate_policy: v })}
+              choices={[
+                { value: "rename", label: "Keep both", hint: "The new one gets a number" },
+                { value: "replace", label: "Replace it", hint: "The old one is gone" },
+                { value: "skip", label: "Skip the new one", hint: "Nothing changes" },
+              ]}
+            />
           </div>
           <Toggle label="Notifications" hint="When files or texts arrive and when someone needs an answer" on={s.notifications} onChange={(v) => save({ notifications: v })} />
           {!!left?.files && (
@@ -88,6 +103,7 @@ export function SettingsPage() {
       <section>
         <h2>App</h2>
         <div className="group">
+          {isPhone ? <PhoneRows /> : <>
           <Toggle
             label={os === "windows" ? "Start with Windows" : "Start when I sign in"}
             hint={`Starts in the ${os === "macos" ? "menu bar" : "tray"}, ready to receive`}
@@ -100,6 +116,7 @@ export function SettingsPage() {
             on={s.close_to_tray}
             onChange={(v) => save({ close_to_tray: v })}
           />
+          </>}
           <fieldset className="row">
             <legend className="row-text">Accent color</legend>
             <div className="swatches">
@@ -111,17 +128,17 @@ export function SettingsPage() {
               ))}
             </div>
           </fieldset>
-          <Toggle label="Keep a history of transfers" hint="Stored only on this computer" on={s.history_enabled} onChange={(v) => save({ history_enabled: v })} />
+          <Toggle label="Keep a history of transfers" hint={`Stored only on ${here}`} on={s.history_enabled} onChange={(v) => save({ history_enabled: v })} />
         </div>
       </section>
 
       <section>
         <h2>About and help</h2>
         <div className="group">
-          <Updates />
+          {isPhone ? <Row label={`WireLink ${version}`} hint="New versions are at github.com/nah1121/wirelink/releases. Install them over this one; your settings stay." /> : <Updates />}
           <Row label="Setup guide" hint="The steps for connecting another computer"><Button onClick={() => save({ onboarded: false })}>Show</Button></Row>
           <Row label="Support report" hint="A text file with connection details and recent messages from the app. It lists computer names and cable addresses, not the contents of your files. Read it before you send it to anyone.">
-            <Button onClick={() => pickReportPath().then((p) => (p ? api.saveReport(p).then(() => say("Report saved.")) : undefined)).catch(fail)}>Save report</Button>
+            <Button onClick={() => (isPhone ? Promise.resolve(`${s.download_dir}/wirelink-report.txt`) : pickReportPath()).then((p) => (p ? api.saveReport(p).then(() => say(isPhone ? `Saved as ${p}` : "Report saved.")) : undefined)).catch(fail)}>Save report</Button>
           </Row>
           <Row label="Licence" hint="Free for noncommercial use (PolyForm Noncommercial 1.0.0). For commercial use, ask first at github.com/nah1121/wirelink." />
           <Row label="Open source licences" hint={`WireLink ${version} includes open source software`}>
@@ -130,6 +147,31 @@ export function SettingsPage() {
         </div>
       </section>
       {licences !== null && <Dialog wide title="Open source licences" onClose={() => setLicences(null)}><pre className="licences">{licences}</pre></Dialog>}
+    </>
+  );
+}
+
+/** What Android can take away again, and the theme, which computers have in the side bar. */
+function PhoneRows() {
+  const { fail } = useApp();
+  const phone = usePhoneStatus();
+  const [theme, setTheme] = useState(loadTheme);
+  const open = (what: string) => () => void api.phoneSettings(what).catch(fail);
+  return (
+    <>
+      <div className="row">
+        <span className="row-text"><span>Theme</span></span>
+        <Select<ThemeChoice>
+          label="Theme"
+          value={theme}
+          onChange={(t) => { setTheme(t); saveAndApply(t, loadAccent()); }}
+          choices={[{ value: "system", label: "Match system" }, { value: "light", label: "Light" }, { value: "dark", label: "Dark" }]}
+        />
+      </div>
+      <Row label="Receiving in the background" hint="WireLink stays on after you leave it. To end it, press Stop in its notification. It does not start by itself after a restart of this device." />
+      {phone && !phone.notifications && <Row label="Notifications are off" hint="You will not see questions from other computers"><Button onClick={open("notifications")}>Allow</Button></Row>}
+      {phone && !phone.battery && <Row label="Android may stop WireLink" hint="While the screen is off, to save battery"><Button onClick={open("battery")}>Keep running</Button></Row>}
+      <Row label="USB tethering" hint="Lets WireLink use a USB cable to a computer. Plug in the cable first."><Button onClick={open("tethering")}>Open settings</Button></Row>
     </>
   );
 }

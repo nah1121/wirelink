@@ -1,10 +1,16 @@
 pub mod awake;
 pub mod commands;
 pub mod config;
+#[cfg(desktop)]
+pub mod desktop;
+#[cfg(mobile)]
+#[path = "mobile.rs"]
 pub mod desktop;
 pub mod error;
 pub mod network;
 pub mod outbox;
+#[cfg(target_os = "android")]
+pub mod phone;
 pub mod privilege;
 pub mod protocol;
 pub mod security;
@@ -33,12 +39,19 @@ pub struct StartNotes(pub Mutex<Vec<String>>);
 #[derive(Default)]
 pub struct Chosen(pub Mutex<Vec<String>>);
 
+/// A pairing that is going on, for a screen that was opened in the middle of it.
+#[derive(Default)]
+pub struct PairingNow(pub Mutex<Option<protocol::pairing::PairingView>>);
+
 /// The last log lines, for "Save support report".
 #[derive(Clone, Default)]
 pub struct RecentLog(pub Arc<Mutex<VecDeque<String>>>);
 
 impl Write for RecentLog {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        #[cfg(target_os = "android")]
+        phone::log_line(buf);
+        #[cfg(not(target_os = "android"))]
         let _ = std::io::stderr().write_all(buf);
         let mut g = lock(&self.0);
         g.push_back(String::from_utf8_lossy(buf).trim_end().to_string());
@@ -55,6 +68,7 @@ impl Write for RecentLog {
 
 fn fatal(message: &str) -> ! {
     log::error!("{message}");
+    #[cfg(desktop)]
     rfd::MessageDialog::new()
         .set_level(rfd::MessageLevel::Error)
         .set_title("WireLink cannot start")
@@ -76,9 +90,10 @@ fn on_event(app: &tauri::AppHandle, ev: AppEvent) {
         }
         AppEvent::Pairing(v) => {
             if v.incoming && v.stage == "compare" {
-                desktop::notify(app, "Pairing request", &format!("{} wants to connect to this computer", v.peer_name));
+                desktop::notify(app, "Pairing request", &format!("{} wants to connect to this {}", v.peer_name, if cfg!(mobile) { "device" } else { "computer" }));
                 desktop::ask_for_attention(app);
             }
+            *lock(&app.state::<PairingNow>().0) = (v.stage != "done" && v.stage != "failed").then(|| v.clone());
             let _ = app.emit("pairing", v);
         }
         AppEvent::Text(t) => {
@@ -158,6 +173,8 @@ fn start_background(app: &tauri::AppHandle, e: &Arc<Engine>) {
 
     let (h, eng) = (app.clone(), e.clone());
     std::thread::spawn(move || {
+        #[cfg(target_os = "android")]
+        let mut turns = 0u32;
         let (mut last, mut awake, mut watcher) = (Instant::now(), awake::KeepAwake::default(), desktop::Watcher::default());
         loop {
             std::thread::sleep(Duration::from_millis(200));
@@ -170,6 +187,15 @@ fn start_background(app: &tauri::AppHandle, e: &Arc<Engine>) {
                 awake.set(eng.store.moving());
             }
             eng.store.persist(false);
+            #[cfg(target_os = "android")]
+            {
+                turns = turns.wrapping_add(1);
+                if turns % 5 == 0 && phone::stop_asked() {
+                    eng.store.persist(true);
+                    eng.history.flush();
+                    phone::end();
+                }
+            }
             let chosen = outbox::collect();
             if !chosen.is_empty() {
                 lock(&h.state::<Chosen>().0).extend(chosen);
@@ -185,17 +211,20 @@ pub fn run() {
     let recent = RecentLog::default();
     let filter = env_logger::Env::default().default_filter_or("warn,wirelink_lib=info");
     let _ = env_logger::Builder::from_env(filter).target(env_logger::Target::Pipe(Box::new(recent.clone()))).try_init();
+    #[cfg(desktop)]
     outbox::note_args();
     // rustls needs one crypto provider installed before the first connection.
     let _ = security::tls::provider().install_default();
 
+    #[allow(unused_mut)]
     let mut builder = tauri::Builder::default();
+    #[cfg(desktop)]
     if !cfg!(debug_assertions) || std::env::var_os("WIRELINK_DEV_DIR").is_none() {
         // Must come first: a second launch just brings the running one to the front.
         builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| desktop::show_main_window(app)));
     }
-    builder
-        .plugin(tauri_plugin_dialog::init())
+    #[cfg(desktop)]
+    let builder = builder
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
@@ -203,9 +232,12 @@ pub fn run() {
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
             Some(vec!["--minimized"]),
         ))
-        .manage(commands::PendingUpdate::default())
+        .manage(commands::PendingUpdate::default());
+    builder
+        .plugin(tauri_plugin_dialog::init())
         .manage(desktop::HasTray::default())
         .manage(Chosen::default())
+        .manage(PairingNow::default())
         .manage(recent)
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
@@ -230,7 +262,7 @@ pub fn run() {
             };
             #[cfg(unix)]
             // SAFETY: has no arguments and cannot fail.
-            if unsafe { libc::geteuid() } == 0 {
+            if unsafe { libc::geteuid() } == 0 && !cfg!(target_os = "android") {
                 notes.push("WireLink is running as root. It does not need that, and received files will belong to root. Start it as your normal user.".into());
             }
             let history = History::load_from(dir.join("history.json"), cfg.history_enabled);
@@ -250,6 +282,8 @@ pub fn run() {
                 desktop::show_main_window(app.handle());
             }
             start_background(app.handle(), &engine);
+            #[cfg(target_os = "android")]
+            phone::serve();
             tauri::async_runtime::spawn(async move { engine.continue_after_start(go_on).await });
             Ok(())
         })
@@ -283,6 +317,11 @@ pub fn run() {
             commands::personal_folders,
             commands::measure,
             commands::fix_adapter,
+            commands::phone_status,
+            commands::phone_settings,
+            commands::phone_pick,
+            commands::phone_look,
+            commands::phone_folders,
             commands::get_history,
             commands::clear_history,
             commands::save_report,
@@ -298,6 +337,11 @@ pub fn run() {
                     e.history.flush();
                 }
             }
+            // Swiped away: files still arrive, and opening WireLink again brings a new screen.
+            #[cfg(target_os = "android")]
+            tauri::RunEvent::ExitRequested { code: None, api, .. } => api.prevent_exit(),
+            #[cfg(target_os = "android")]
+            tauri::RunEvent::ActivityRequested { activity_id, .. } => desktop::new_screen(app, activity_id),
             #[cfg(target_os = "macos")]
             tauri::RunEvent::Reopen { .. } => desktop::show_main_window(app),
             // Dropped on the Dock icon, or "Open With" in Finder.

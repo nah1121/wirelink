@@ -157,6 +157,7 @@ pub fn list_adapters() -> Vec<RawAdapter> {
                     is_hardware: is_hardware(a.Luid),
                     ip_enabled: flags & (IP_ADAPTER_IPV4_ENABLED | IP_ADAPTER_IPV6_ENABLED) != 0,
                     ipv4_automatic: flags & IP_ADAPTER_DHCP_ENABLED != 0,
+                    made_up_address: (a.PhysicalAddressLength > 0).then(|| a.PhysicalAddress[0] & 2 != 0),
                     speed_mbps: Some(a.TransmitLinkSpeed).filter(|&s| s != 0 && s != u64::MAX).map(|s| (s / 1_000_000) as u32),
                 };
 

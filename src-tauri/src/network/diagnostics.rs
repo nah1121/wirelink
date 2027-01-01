@@ -56,6 +56,8 @@ fn report(ifaces: Vec<CableInterface>, listener_error: Option<String>, os: &str,
             CableKind::DirectEthernet => "Ethernet",
             CableKind::UsbEthernetAdapter => "USB network adapter",
             CableKind::UnknownWired => "wired connection",
+            CableKind::PhoneUsb if os == "android" => "USB",
+            CableKind::PhoneUsb => "phone on USB",
             CableKind::HomeNetwork => "network cable to the router",
             CableKind::Wifi => "Wi-Fi",
         };
@@ -64,6 +66,17 @@ fn report(ifaces: Vec<CableInterface>, listener_error: Option<String>, os: &str,
             tips.push("If the other computer does not appear, open System Settings > Privacy & Security > Local Network and turn on WireLink.".to_string());
         }
         (DiagnosticStatus::Ready, if best.kind.is_shared() { format!("Network ready: {label}") } else { format!("Cable ready: {label}") }, tips)
+    } else if os == "android" {
+        let mut tips = vec!["To use a USB cable, connect it to the computer and turn on USB tethering on this phone.".to_string()];
+        if wireless {
+            tips.insert(0, "Connect this phone and the computer to the same Wi-Fi.".to_string());
+        }
+        let (status, headline) = if wireless {
+            (DiagnosticStatus::NoNetwork, "This phone is not on a network")
+        } else {
+            (DiagnosticStatus::NoCableDetected, "No cable connection found")
+        };
+        (status, headline.to_string(), tips)
     } else if wireless {
         (
             DiagnosticStatus::NoNetwork,
@@ -84,7 +97,12 @@ fn report(ifaces: Vec<CableInterface>, listener_error: Option<String>, os: &str,
             DiagnosticStatus::RouterOnly,
             "This cable goes to a router, not to another computer".to_string(),
             vec![
-                "WireLink needs a cable that runs directly from this computer to the other one.".to_string(),
+                if os == "macos" {
+                    "WireLink needs a cable that runs directly from this computer to the other one. For an Android phone on a USB cable, choose Wireless."
+                } else {
+                    "WireLink needs a cable that runs directly from this computer to the other one."
+                }
+                .to_string(),
                 "To stay online, leave the router cable in and connect the two computers through a second port or a USB network adapter.".to_string(),
             ],
         )
@@ -177,7 +195,7 @@ mod tests {
     #[test]
     fn wording_is_plain_and_only_about_this_system() {
         let cases = || [vec![], vec![iface(false, true)], vec![iface(false, false)], vec![iface(true, false)]];
-        for os in ["windows", "macos", "linux"] {
+        for os in ["windows", "macos", "linux", "android"] {
             for (ifaces, wireless) in cases().into_iter().zip([true, false, false, false]).chain([(vec![], false)]) {
                 let r = report(ifaces, None, os, wireless);
                 let text = format!("{} {}", r.headline, r.recommendations.join(" "));

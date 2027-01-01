@@ -7,10 +7,10 @@ use crate::protocol::pairing;
 use crate::security::path_guard::{resolve_existing, resolve_safe_path, sanitize_component};
 use crate::security::tls::{sha256_hex, PAIRING_ALPN};
 use crate::transfer::approvals::{Answer, IncomingRequest, PROMPT_TIMEOUT};
-use crate::transfer::engine::{store_received, AppEvent, Engine, ReceivedText};
+use crate::transfer::engine::{store_received, store_small, AppEvent, Engine, ReceivedText};
 use crate::transfer::files::*;
 use crate::transfer::lanes::{self, Job, Offer, Span, LANES_FROM};
-use crate::transfer::pipeline::{guarded, hash_prefix_async, recv_file, send_file};
+use crate::transfer::pipeline::{guarded, hash_prefix_async, recv_file, recv_small, send_file};
 use crate::transfer::store::*;
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -24,11 +24,11 @@ use uuid::Uuid;
 
 const MAX_HANDSHAKES: usize = 128;
 /// Anybody can start a handshake, so one address never gets all of them.
-const MAX_HANDSHAKES_PER_ADDRESS: usize = 24;
-const MAX_SESSIONS: usize = 96;
+const MAX_HANDSHAKES_PER_ADDRESS: usize = 32;
+const MAX_SESSIONS: usize = 192;
 /// Room for three batches with their files and extra connections, browsing, control messages and
 /// reachability checks.
-const MAX_PER_ADDRESS: usize = 48;
+const MAX_PER_ADDRESS: usize = 96;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long a connection may sit between two requests.
@@ -142,7 +142,7 @@ pub async fn serve(e: Arc<Engine>, listener: TcpListener) {
         let Some(place) = places.take(ip, MAX_PER_ADDRESS) else { continue };
         let Some(shake_place) = shakes.take(ip, MAX_HANDSHAKES_PER_ADDRESS) else { continue };
         let Ok(shaking) = handshakes.clone().try_acquire_owned() else { continue };
-        let tcp = crate::protocol::wire(tcp);
+        let tcp = crate::protocol::wire(tcp, Default::default());
         let (e, normal, pair, sessions) = (e.clone(), normal.clone(), pair.clone(), sessions.clone());
         tokio::spawn(async move {
             let _place = place;
@@ -154,6 +154,8 @@ pub async fn serve(e: Arc<Engine>, listener: TcpListener) {
             };
             let (mut tls, pairing) = match tokio::time::timeout(HANDSHAKE_TIMEOUT, shake).await {
                 Ok(Ok(v)) => v,
+                // A look whether this computer can be reached, which every paired one takes often.
+                Ok(Err(err)) if err.kind() == std::io::ErrorKind::UnexpectedEof => return,
                 Ok(Err(err)) => return log::info!("Handshake with {addr} failed: {err}"),
                 Err(_) => return,
             };
@@ -297,6 +299,7 @@ where
         RequestFrame::PushFileInit { relative_path, total_bytes, batch, transfer_id, modified_ms, unix_mode, proto, lanes } => {
             let file_id = transfer_id.unwrap_or_else(|| Uuid::new_v4().to_string());
             let info = batch.unwrap_or_else(|| BatchInfo {
+                interruptions: 0,
                 id: file_id.clone(),
                 label: String::new(),
                 file_count: 1,
@@ -411,12 +414,12 @@ where
     if !valid_id(&info.id) || !valid_id(&item.id) {
         return Err(WireLinkError::Protocol("Invalid transfer id.".into()));
     }
-    let (root, policy, here) = {
+    let (root, policy, here, auto_resume) = {
         let c = lock(&e.cfg);
-        (PathBuf::from(&c.download_dir), c.duplicate_policy, c.device_name.clone())
+        (PathBuf::from(&c.download_dir), c.duplicate_policy, c.device_name.clone(), c.auto_resume)
     };
     let missing = |_| WireLinkError::OnHold(format!("The download folder on {here} is not available. Is its drive connected?"));
-    std::fs::create_dir_all(&root).map_err(missing)?;
+    make_dir(&root).map_err(missing)?;
     let final_path = resolve_safe_path(&root, &item.rel)?;
     if final_path == root {
         return Err(WireLinkError::Protocol("Invalid file name.".into()));
@@ -430,6 +433,10 @@ where
 
     let known = e.store.find_wire(&who.fp, &info.id).or_else(|| e.store.find_wire(&who.fp, &item.id));
     let known = known.filter(|id| e.store.get(id, |b| !b.local && b.direction == TransferDirection::Receive).unwrap_or(false));
+    if let Some(id) = known.as_deref().filter(|id| e.store.must_ask_to_go_on(id, &info, auto_resume)) {
+        e.store.stop(id, false, false, Some(crate::transfer::engine::INTERRUPTED.into()));
+        return Err(WireLinkError::OnHold(format!("The connection was interrupted, and {here} does not go on by itself. Press Resume here or there.")));
+    }
     let admit = |id: &str| e.store.admit(id, &info, &item.id, &item.rel, item.size, item.modified_ms);
     let admission = loop {
         let a = known.as_deref().map_or(Admission::Ask, admit);
@@ -506,7 +513,7 @@ where
     }
 
     if let Some(parent) = final_path.parent() {
-        std::fs::create_dir_all(parent)?;
+        make_dir(parent)?;
     }
     let part = part_path_for(&final_path, &who.fp, size, meta.modified_ms);
     // After a lost cable or a quick resume, the old connection may still be writing this file.
@@ -551,14 +558,21 @@ where
         let offer = (want_lanes && size - offset >= LANES_FROM).then(|| e.lanes.offer(&who.fp));
         write_json_frame(s, &ResponseFrame::PushReady { resume_offset: offset, lane_token: offer.as_ref().map(|o| o.token.clone()) }).await?;
         let stop = || run.stopped() || e.barred(who.shared);
-        let extra = start_lanes(s, offer, &stop, |n| lanes::receiving(n, Span { start: offset, total: size })).await?;
-        let hasher = hash_prefix_async(part.clone(), offset, &stop).await?;
-        let mut last = offset;
-        let actual = recv_file(s, extra, &part, offset, size, hasher, |n| {
-            e.store.progress(&id, &file_id, n, n - last);
-            last = n;
-        }, stop)
-        .await?;
+        let (small, actual) = if offset == 0 && size <= SMALL_FILE {
+            let (data, actual) = recv_small(s, size, &stop).await?;
+            e.store.progress(&id, &file_id, size, size);
+            (Some(data), actual)
+        } else {
+            let extra = start_lanes(s, offer, &stop, |n| lanes::receiving(n, Span { start: offset, total: size })).await?;
+            let hasher = hash_prefix_async(part.clone(), offset, &stop).await?;
+            let mut last = offset;
+            let actual = recv_file(s, extra, &part, offset, size, hasher, |n| {
+                e.store.progress(&id, &file_id, n, n - last);
+                last = n;
+            }, &stop)
+            .await?;
+            (None, actual)
+        };
         let done = guarded(read_json_frame::<_, RequestFrame>(s, MAX_REQUEST), &stop, REQUEST_TIMEOUT).await?;
         let RequestFrame::PushDone { blake3_hex } = done else {
             return Err(WireLinkError::Protocol("Expected the file digest after the data.".into()));
@@ -567,7 +581,10 @@ where
             let _ = std::fs::remove_file(&part);
             return Err(WireLinkError::ChecksumMismatch);
         }
-        let saved = store_received(part.clone(), final_path.clone(), policy, meta, who.mark).await?;
+        let saved = match small {
+            Some(data) => store_small(data, part.clone(), final_path.clone(), policy, meta, who.mark).await?,
+            None => store_received(part.clone(), final_path.clone(), policy, meta, who.mark).await?,
+        };
         Ok((saved, actual))
     }
     .await;
@@ -712,7 +729,11 @@ where
 
 pub fn list_dir(root: &Path, relative_path: &str) -> Result<Vec<RemoteEntry>> {
     if !root.is_dir() {
-        return Err(WireLinkError::Protocol("The shared folder on the other computer is not available.".into()));
+        return Err(WireLinkError::Protocol(if cfg!(target_os = "android") {
+            "The phone does not let WireLink open its files yet. Open WireLink there and allow access to files.".into()
+        } else {
+            "The shared folder on the other computer is not available.".into()
+        }));
     }
     let dir = resolve_existing(root, relative_path)?;
     let mut entries = Vec::new();

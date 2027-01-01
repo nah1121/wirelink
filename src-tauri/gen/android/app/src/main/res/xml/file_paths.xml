@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Only for opening a received file in another app; each file is handed over on its own. -->
+<paths xmlns:android="http://schemas.android.com/apk/res/android">
+  <external-path name="storage" path="." />
+  <root-path name="cards" path="storage/" />
+</paths>

@@ -1,6 +1,6 @@
 # How WireLink works
 
-This describes version 0.3. The original plan in [wirelink_engineering_spec.md](wirelink_engineering_spec.md) is kept for its background on hardware; where the two differ, this file and the code are right.
+This describes version 0.4. The original plan in [wirelink_engineering_spec.md](wirelink_engineering_spec.md) is kept for its background on hardware; where the two differ, this file and the code are right.
 
 ## Parts
 
@@ -13,15 +13,17 @@ This describes version 0.3. The original plan in [wirelink_engineering_spec.md](
 | Security | `security/` | TLS setup, certificate pinning and checks on every path that comes from the other computer. |
 | Network | `network/` | Finds direct-cable adapters, announces this computer, finds the other one and explains problems. |
 | Desktop | `desktop.rs`, `awake.rs`, `commands.rs`, `lib.rs` | Tray, notifications, taskbar progress, keeping the computer awake, and the commands the window calls. |
+| Android | `phone.rs`, `mobile.rs`, `gen/android/` | The bridge to a small Kotlin part: permissions, file picker, Share button, notifications and the service that keeps the app running. Everything else is the same code as on computers. |
 | Interface | `src/` | React. `api.ts` lists every command; `state.tsx` holds what all pages share. |
 
-To see the interface with made-up data in a normal browser, run `npm run dev` and open `http://localhost:1420/?s=busy`. Other scenes: `new`, `offline`, `empty`, `ask`, `text`, `pair`. This data is not part of released builds.
+To see the interface with made-up data in a normal browser, run `npm run dev` and open `http://localhost:1420/?s=busy`. Other scenes: `new`, `offline`, `empty`, `ask`, `text`, `pair`. Add `&phone` for the Android version. This data is not part of released builds.
 
 ## Wired and wireless
 
 `network/interface.rs` decides which adapters are used. Announcements go out only on those, and the server refuses connections that arrive any other way.
 
 - **Wired:** direct cables only. Wi-Fi, virtual and VPN adapters, and adapters that lead to a router, are not used. On Windows, a router typed into the settings of an adapter counts only while it answers, because it stays in the settings when the cable moves to another computer.
+  A phone or tablet with USB tethering counts as a direct cable, although it gives out the addresses like a router. Mobile routers on USB look alike but have a hardware address from a maker, so they count as a shared network.
 - **Wireless:** also Wi-Fi, the hotspot of this computer and adapters that lead to a router. The other computer must be on the same subnet. VPN and other virtual adapters are never used.
 
 When a computer is heard in several ways, a direct cable wins over a router cable, and that over Wi-Fi. The engine looks up the address again for every file, so a running batch follows.
@@ -46,6 +48,8 @@ All connections use TLS 1.3 with certificates on both ends. After pairing, a dif
 - Data goes to `<name>.wirelink.part` first. It gets its final name only after both computers agree on the BLAKE3 checksum of the whole file.
 - A transfer continues from the partial file after a pause, a pulled cable or a restart.
 - Files of 16 MB and more use up to three extra connections (`transfer/lanes.rs`), because encrypting one connection keeps one processor core busy. Blocks of 1 MB are dealt out in turn and put back in order before they are hashed and written, so a partial file never has gaps. The other side offers a one-time token, and only the computer that the file belongs to can join with it.
+- While data should be moving but nothing arrives for 2.5 seconds, WireLink tests the address in use. Two failed tests count as a lost connection, so a slow connection is not mistaken for a dead one.
+- After a lost connection, the setting `auto_resume` of the receiving device decides whether the transfer goes on by itself. The sending device reports the number of interruptions in `BatchInfo.interruptions`. Versions before 0.4 do not send it, and their transfers always go on.
 - A full disk or a missing drive is not the fault of a file, so it pauses the batch on both computers and gives the reason.
 - A send to a paired computer that is not connected waits. Batches that were not paused when the app closed go on when it starts again.
 - Files chosen in the right-click menu, the tray or the Dock go through a small folder (`outbox.rs`), because Windows starts one copy of the app for each selected file.
@@ -54,11 +58,11 @@ All connections use TLS 1.3 with certificates on both ends. After pairing, a dif
 
 ## Compatibility
 
-`PROTO_VERSION` is 1. Versions before 0.3 count as 0. Computers that are already paired keep working together across these versions; new pairings need 0.3 on both, because the old pairing code could be attacked. New message fields must stay optional so that older versions can still read them.
+`PROTO_VERSION` is 1. Versions before 0.3 count as 0. Computers that are already paired keep working together across these versions; new pairings need 0.3 on both, because the old pairing code could be attacked. Android needs 0.4 on the Android device only. New message fields must stay optional so that older versions can still read them.
 
 ## Data on disk
 
-Everything is in the `wirelink` folder of the user's configuration folder: `config.json` with a backup copy, the certificate and its private key, unfinished transfers and `history.json`.
+Everything is in the `wirelink` folder of the user's configuration folder: `config.json` with a backup copy, the certificate and its private key, unfinished transfers and `history.json`. On Android it is in the private storage of the app.
 
 For development, set `WIRELINK_DEV_DIR` to use another folder. This works in debug builds only.
 

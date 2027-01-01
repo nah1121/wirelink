@@ -4,14 +4,16 @@ import { api } from "../api";
 import { Loader } from "../components/Logo";
 import { Button, Dialog, Empty } from "../components/ui";
 import { bytes, count, files as nFiles, when } from "../format";
+import { useBack } from "../phone";
 import { useApp } from "../state";
 import type { RemoteEntry } from "../types";
+import { DevicePicker } from "../components/Select";
 
 type Key = "name" | "modified_epoch" | "size";
 const STEP = 500;
 
 export function FilesPage() {
-  const { target, targets, setTarget, go, fail } = useApp();
+  const { target, targets, go, fail } = useApp();
   const [path, setPath] = useState("");
   const [entries, setEntries] = useState<RemoteEntry[] | null>(null);
   const [error, setError] = useState("");
@@ -44,6 +46,12 @@ export function FilesPage() {
     if (online) load("");
     else request.current++;
   }, [online, load]);
+
+  useBack(1, () => {
+    if (!path) return false;
+    load(path.split("/").slice(0, -1).join("/"));
+    return true;
+  });
 
   const shown = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -100,11 +108,7 @@ export function FilesPage() {
           <h1>Files</h1>
           <p>The shared folder on {target.name}</p>
         </div>
-        {targets.length > 1 && (
-          <select aria-label="Computer" value={target.id} onChange={(e) => setTarget(e.target.value)}>
-            {targets.map((t) => <option key={t.id} value={t.id}>{t.name}{t.online ? "" : " (offline)"}</option>)}
-          </select>
-        )}
+        {targets.length > 1 && <DevicePicker />}
       </header>
       {!online ? (
         <Empty title={`${target.name} is offline`}>Connect it and open WireLink on it to see its files.</Empty>
@@ -191,7 +195,7 @@ export function FilesPage() {
               </span>
               <Button onClick={() => setPicked(new Set())}>Clear</Button>
               <Button kind="primary" icon={<Download size={16} />} onClick={() => download(chosen)}>
-                Download {chosen.every((e) => !e.is_dir) ? nFiles(chosen.length) : `${chosen.length} items`}
+                Download {chosen.every((e) => !e.is_dir) ? nFiles(chosen.length) : chosen.length === 1 ? "1 folder" : `${chosen.length} items`}
               </Button>
             </div>
           )}

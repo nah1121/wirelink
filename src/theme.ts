@@ -1,3 +1,6 @@
+import { api } from "./api";
+import { isPhone } from "./phone";
+
 export type ThemeChoice = "system" | "light" | "dark";
 export type AccentChoice = "sky" | "green" | "violet" | "orange";
 
@@ -25,6 +28,7 @@ export function applyTheme(theme: ThemeChoice, accent: AccentChoice): void {
       : theme;
   document.documentElement.dataset.theme = resolved;
   document.documentElement.dataset.accent = accent;
+  if (isPhone) void api.phoneLook(resolved === "dark").catch(() => {});
 }
 
 export function saveAndApply(theme: ThemeChoice, accent: AccentChoice): void {

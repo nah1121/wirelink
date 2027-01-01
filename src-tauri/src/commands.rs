@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, State};
+#[cfg(desktop)]
 use tauri_plugin_opener::OpenerExt;
 
 type Eng<'a> = State<'a, Arc<Engine>>;
@@ -35,6 +36,7 @@ pub struct SettingsView {
     download_dir: String,
     auto_accept: bool,
     duplicate_policy: DuplicatePolicy,
+    auto_resume: bool,
     history_enabled: bool,
     start_with_windows: bool,
     close_to_tray: bool,
@@ -53,6 +55,7 @@ fn settings(e: &Engine) -> SettingsView {
         download_dir: c.download_dir.clone(),
         auto_accept: c.auto_accept,
         duplicate_policy: c.duplicate_policy,
+        auto_resume: c.auto_resume,
         history_enabled: c.history_enabled,
         start_with_windows: c.start_with_windows,
         close_to_tray: c.close_to_tray,
@@ -95,12 +98,13 @@ pub struct Snapshot {
     transfers: Vec<BatchView>,
     requests: Vec<IncomingRequest>,
     texts: Vec<ReceivedText>,
+    pairing: Option<crate::protocol::pairing::PairingView>,
     notes: Vec<String>,
 }
 
 /// Everything the interface needs when it starts or reloads.
 #[tauri::command]
-pub fn snapshot(app: AppHandle, e: Eng, notes: State<StartNotes>) -> Snapshot {
+pub fn snapshot(app: AppHandle, e: Eng, notes: State<StartNotes>, pairing: State<crate::PairingNow>) -> Snapshot {
     Snapshot {
         version: app.package_info().version.to_string(),
         os: std::env::consts::OS,
@@ -110,6 +114,7 @@ pub fn snapshot(app: AppHandle, e: Eng, notes: State<StartNotes>) -> Snapshot {
         transfers: e.store.views(),
         requests: e.approvals.open(),
         texts: lock(&e.texts).clone(),
+        pairing: lock(&pairing.0).clone(),
         notes: std::mem::take(&mut *lock(&notes.0)),
     }
 }
@@ -298,7 +303,7 @@ fn may_run(p: &Path) -> bool {
         "vbs", "vbe", "js", "jse", "wsf", "wsh", "hta", "cpl", "msc", "jar", "lnk", "url", "reg", "inf", "scf", "gadget",
         "chm", "iso", "img", "vhd", "vhdx", "library-ms", "settingcontent-ms", "sh", "bash", "zsh", "command", "tool",
         "app", "pkg", "dmg", "workflow", "terminal", "action", "scpt", "applescript", "desktop", "run", "appimage",
-        "deb", "rpm", "flatpakref", "py", "pyw", "pl", "rb", "webloc", "inetloc", "fileloc", "docm", "xlsm", "pptm",
+        "deb", "apk", "rpm", "flatpakref", "py", "pyw", "pl", "rb", "webloc", "inetloc", "fileloc", "docm", "xlsm", "pptm",
         "xll", "one", "theme", "diagcab", "msp", "mst", "ade", "adp", "mdb", "accde",
     ];
     if let Some(x) = p.extension() {
@@ -328,12 +333,20 @@ pub async fn open_saved(app: AppHandle, e: Eng<'_>, id: String, file_id: Option<
     if !path.exists() {
         return fail("The file was moved or deleted.");
     }
+    #[cfg(target_os = "android")]
+    {
+        let _ = app;
+        return crate::phone::open(&path, reveal || may_run(&path));
+    }
+    #[cfg(desktop)]
     let text = path.to_string_lossy().to_string();
+    #[cfg(desktop)]
     let r = if reveal || may_run(&path) {
         app.opener().reveal_item_in_dir(&path)
     } else {
         app.opener().open_path(text, None::<&str>)
     };
+    #[cfg(desktop)]
     r.map_err(|e| WireLinkError::Protocol(format!("Could not open it: {e}")))
 }
 
@@ -347,6 +360,12 @@ pub async fn open_folder(app: AppHandle, e: Eng<'_>, which: String) -> Result<()
     if !Path::new(&dir).is_dir() {
         return fail(format!("This folder is not available: {dir}"));
     }
+    #[cfg(target_os = "android")]
+    {
+        let _ = app;
+        return crate::phone::open(Path::new(&dir), true);
+    }
+    #[cfg(desktop)]
     app.opener().open_path(dir, None::<&str>).map_err(|e| WireLinkError::Protocol(format!("Could not open it: {e}")))
 }
 
@@ -413,6 +432,99 @@ pub async fn measure(path: String) -> Result<Amount> {
     .await
 }
 
+// ---- phones --------------------------------------------------------------------------------
+
+#[derive(Serialize)]
+pub struct FolderList {
+    /// Empty for the list of storages.
+    path: String,
+    parent: Option<String>,
+    folders: Vec<PersonalFolderPath>,
+}
+
+#[derive(Serialize)]
+pub struct PersonalFolderPath {
+    name: String,
+    path: String,
+}
+
+/// What the user still has to allow. Nothing on computers.
+#[tauri::command]
+pub async fn phone_status(e: Eng<'_>) -> Result<serde_json::Value> {
+    #[cfg(target_os = "android")]
+    {
+        let s = blocking(crate::phone::status).await?;
+        if s["files"] == true {
+            let c = lock(&e.cfg);
+            let _ = std::fs::create_dir_all(&c.download_dir);
+            let _ = std::fs::create_dir_all(&c.shared_dir);
+        }
+        return Ok(s);
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = e;
+        Ok(serde_json::Value::Null)
+    }
+}
+
+/// Open one of Android's own settings screens: files, notifications, battery or tethering.
+#[tauri::command]
+pub async fn phone_settings(what: String) -> Result<()> {
+    #[cfg(target_os = "android")]
+    return blocking(move || crate::phone::settings(&what)).await?;
+    #[cfg(not(target_os = "android"))]
+    fail(format!("Only phones have this: {what}"))
+}
+
+/// Android's file picker. Empty when the user cancels.
+#[tauri::command]
+pub async fn phone_pick() -> Result<Vec<String>> {
+    #[cfg(target_os = "android")]
+    return blocking(crate::phone::pick).await?;
+    #[cfg(not(target_os = "android"))]
+    Ok(Vec::new())
+}
+
+/// Colours of the bars around the app.
+#[tauri::command]
+pub async fn phone_look(dark: bool) -> Result<()> {
+    #[cfg(target_os = "android")]
+    crate::phone::look(dark);
+    let _ = dark;
+    Ok(())
+}
+
+/// The folders in a folder. Android's own folder picker refuses Download and whole storages.
+#[tauri::command]
+pub async fn phone_folders(path: String) -> Result<FolderList> {
+    #[cfg(target_os = "android")]
+    return blocking(move || list_folders(path, crate::phone::storages())).await?;
+    #[cfg(not(target_os = "android"))]
+    list_folders(path, Vec::new())
+}
+
+fn list_folders(path: String, storages: Vec<(String, String)>) -> Result<FolderList> {
+    let entry = |(name, path)| PersonalFolderPath { name, path };
+    if path.is_empty() {
+        return Ok(FolderList { path, parent: None, folders: storages.into_iter().map(entry).collect() });
+    }
+    let here = Path::new(&path);
+    let Some(top) = storages.iter().map(|s| Path::new(&s.1)).find(|t| here.starts_with(t)) else {
+        return fail("This folder is not on the storage of this phone.");
+    };
+    let mut names: Vec<String> = std::fs::read_dir(here)?
+        .filter_map(|e| e.ok())
+        .filter(|e| e.path().is_dir())
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .filter(|n| !n.starts_with('.'))
+        .collect();
+    names.sort_by_key(|n| n.to_lowercase());
+    let parent = if here == top { String::new() } else { here.parent().unwrap_or(top).to_string_lossy().to_string() };
+    let folders = names.into_iter().map(|n| { let p = here.join(&n).to_string_lossy().to_string(); entry((n, p)) }).collect();
+    Ok(FolderList { path, parent: Some(parent), folders })
+}
+
 // ---- adapters ----------------------------------------------------------------------------
 
 #[tauri::command]
@@ -463,7 +575,21 @@ pub async fn save_report(app: AppHandle, e: Eng<'_>, recent: State<'_, RecentLog
 
 // ---- updates -----------------------------------------------------------------------------
 
+/// Android installs apps itself, so there WireLink has no updater.
+#[cfg(mobile)]
+#[tauri::command]
+pub async fn check_for_update() -> Result<Option<UpdateInfo>> {
+    Ok(None)
+}
+
+#[cfg(mobile)]
+#[tauri::command]
+pub async fn install_update() -> Result<()> {
+    fail("Download the new version from the WireLink page.")
+}
+
 /// An update found by `check_for_update`, kept until the user chooses to install it.
+#[cfg(desktop)]
 #[derive(Default)]
 pub struct PendingUpdate(pub Mutex<Option<tauri_plugin_updater::Update>>, tokio::sync::Mutex<()>);
 
@@ -475,6 +601,7 @@ pub struct UpdateInfo {
 }
 
 /// Look for a newer release. `Ok(None)` means this is the latest version.
+#[cfg(desktop)]
 #[tauri::command]
 pub async fn check_for_update(app: AppHandle, pending: State<'_, PendingUpdate>) -> Result<Option<UpdateInfo>> {
     use tauri_plugin_updater::UpdaterExt;
@@ -498,6 +625,7 @@ pub async fn check_for_update(app: AppHandle, pending: State<'_, PendingUpdate>)
 }
 
 /// Download and install the update found earlier, then restart. It stays available on failure.
+#[cfg(desktop)]
 #[tauri::command]
 pub async fn install_update(app: AppHandle, e: Eng<'_>, pending: State<'_, PendingUpdate>) -> Result<()> {
     let Some(mut update) = lock(&pending.0).clone() else { return fail("Check for updates first.") };

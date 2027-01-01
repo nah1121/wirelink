@@ -24,11 +24,12 @@ export function PeerProblem({ peer }: { peer: Peer }) {
   } else if (peer.reachability === "timed_out" || peer.reachability === "unreachable") {
     title = `${n} is there, but something blocks the connection`;
     steps = [
-      peer.os === "windows"
+      peer.os === "android" ? `On ${n}, open WireLink and keep it on the screen.`
+        : peer.os === "windows"
         ? `On ${n}, run the WireLink setup program again. It opens the Windows firewall for WireLink.`
         : `On ${n}, allow WireLink in the firewall (TCP ${peer.port} and UDP 54322).`,
       peer.cable_kind === "wifi" || peer.cable_kind === "home_network"
-        ? "Turn off any VPN on both computers. On a guest network, switch to the normal one."
+        ? "Turn off any VPN on both. On a guest network, switch to the normal one."
         : "Unplug the cable, plug it back in and wait 30 seconds.",
     ];
   } else {

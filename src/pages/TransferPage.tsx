@@ -7,6 +7,7 @@ import { Button, Empty } from "../components/ui";
 import { MoveDialog } from "../dialogs/MoveDialog";
 import { TextDialog } from "../dialogs/TextDialog";
 import { when } from "../format";
+import { isPhone } from "../phone";
 import { useApp } from "../state";
 
 export function TransferPage() {
@@ -22,7 +23,8 @@ export function TransferPage() {
       <section className={`dropzone ${target ? "" : "off"}`}>
         <h2>{target ? `Send to ${target.name}` : "Send files"}</h2>
         <p>
-          {can ? "Drop files or folders anywhere in this window, or choose them here."
+          {can && isPhone ? "Choose files here, or press Share in any other app and pick WireLink."
+            : can ? "Drop files or folders anywhere in this window, or choose them here."
             : target ? `${target.name} is not connected. Choose files now and they go by themselves once it is.`
             : targets.length === 0 ? "Pair the other computer once, then send as often as you like." : "Choose a computer above."}
         </p>
@@ -34,7 +36,7 @@ export function TransferPage() {
               <Button kind="primary" icon={<FilePlus2 size={18} />} disabled={!target} onClick={() => pickFiles().then((p) => send(p), fail)}>Choose files</Button>
               <Button icon={<FolderPlus size={18} />} disabled={!target} onClick={() => pickFolder("Choose a folder to send").then((p) => (p ? send([p]) : undefined), fail)}>Choose a folder</Button>
               <Button icon={<MessageSquareText size={18} />} disabled={!can} onClick={() => setDialog("text")}>Send text</Button>
-              <Button icon={<HardDriveUpload size={18} />} disabled={!can} onClick={() => setDialog("move")}>Move to a new PC</Button>
+              {!isPhone && <Button icon={<HardDriveUpload size={18} />} disabled={!can} onClick={() => setDialog("move")}>Move to a new PC</Button>}
             </>
           )}
         </div>

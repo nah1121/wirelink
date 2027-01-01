@@ -1,0 +1,62 @@
+name: CI (Android)
+
+# Signs the app if the repository has the two ANDROID_ secrets, and only then offers it as a
+# download. Otherwise it checks that the app can be built. See docs/SIGNING.md.
+on:
+  push:
+    branches: [main, android]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+concurrency:
+  group: android-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: 22
+          cache: npm
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch, 2026-12-22
+        with:
+          toolchain: stable
+          targets: aarch64-linux-android,armv7-linux-androideabi
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: src-tauri
+          key: android
+          cache-on-failure: true
+      - run: npm ci
+      - name: Write third-party notices
+        run: node tools/third_party_notices.mjs public/THIRD_PARTY_NOTICES.txt
+      - name: Build the APK
+        id: apk
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE }}
+          WIRELINK_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          export JAVA_HOME="$JAVA_HOME_17_X64" NDK_HOME="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}"
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            export WIRELINK_KEYSTORE="$RUNNER_TEMP/wirelink.jks"
+            printf %s "$KEYSTORE_BASE64" | base64 -d > "$WIRELINK_KEYSTORE"
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+          fi
+          # 32-bit too: several cheaper phones run a 32-bit Android on a 64-bit chip.
+          npx tauri android build --apk --target aarch64 armv7
+          rm -f "$RUNNER_TEMP/wirelink.jks"
+          # Fails if the setting in .cargo/config.toml did not arrive.
+          grep -q pageGone src-tauri/gen/android/app/src/main/java/com/wirelink/app/generated/RustWebViewClient.kt
+          find src-tauri/gen/android -name '*.apk' -exec ls -l {} \;
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        if: steps.apk.outputs.signed
+        with:
+          name: wirelink-android
+          if-no-files-found: error
+          path: src-tauri/gen/android/app/build/outputs/apk/**/*.apk

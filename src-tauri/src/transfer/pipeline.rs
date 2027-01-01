@@ -27,7 +27,7 @@ const POLL: Duration = Duration::from_millis(200);
 const FIRST_BYTE_LIMIT: Duration = Duration::from_secs(30 * 60);
 pub const IDLE_LIMIT: Duration = Duration::from_secs(60);
 /// Files at least this big are flushed to the disk itself before they are reported as saved.
-const SYNC_FROM: u64 = 1024 * 1024;
+const SYNC_FROM: u64 = 8 * 1024 * 1024;
 const OWN_HASH_THREAD_FROM: u64 = 16 * 1024 * 1024;
 
 fn join_err(e: tokio::task::JoinError) -> WireLinkError {
@@ -270,6 +270,18 @@ pub async fn read_block<R: AsyncRead + Unpin>(r: &mut R, mut buf: Vec<u8>, seen:
     };
     buf.truncate(filled);
     (buf, Some(failure))
+}
+
+/// Receive a whole small file into memory. Returns it with its digest.
+pub async fn recv_small<R: AsyncRead + Unpin>(r: &mut R, total: u64, cancelled: &impl Fn() -> bool) -> Result<(Vec<u8>, String)> {
+    let (data, failure) = read_block(r, vec![0; total as usize], &mut false, cancelled).await;
+    match failure {
+        Some(e) => Err(e),
+        None => {
+            let digest = blake3::hash(&data).to_hex().to_string();
+            Ok((data, digest))
+        }
+    }
 }
 
 /// Receive bytes `start..total` from `r` and `lanes` into `part`, hashing on the way.

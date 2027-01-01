@@ -2,6 +2,7 @@ import { invoke as tauriInvoke } from "@tauri-apps/api/core";
 import { listen as tauriListen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open, save } from "@tauri-apps/plugin-dialog";
+import { askFolder, isPhone, type PhoneStatus } from "./phone";
 import type {
   Amount, Device, Diagnostics, FilesPage, HistoryEntry, RemoteEntry, Settings, Snapshot, UpdateInfo,
 } from "./types";
@@ -69,17 +70,25 @@ export const api = {
   clearHistory: () => invoke<void>("clear_history"),
   saveReport: (path: string) => invoke<void>("save_report", { path }),
   checkForUpdate: () => invoke<UpdateInfo | null>("check_for_update"),
+  phoneStatus: () => invoke<PhoneStatus>("phone_status"),
+  phoneSettings: (what: string) => invoke<void>("phone_settings", { what }),
+  phonePick: () => invoke<string[]>("phone_pick"),
+  phoneLook: (dark: boolean) => invoke<void>("phone_look", { dark }),
+  phoneFolders: (path: string) =>
+    invoke<{ path: string; parent: string | null; folders: { name: string; path: string }[] }>("phone_folders", { path }),
   installUpdate: () => invoke<void>("install_update"),
 };
 
 /** System pickers. Empty when the user cancels. */
 export async function pickFiles(): Promise<string[]> {
+  if (isPhone) return api.phonePick();
   if (!inApp) return ["C:\\Users\\me\\Documents\\Budget.xlsx"];
   const r = await open({ multiple: true, title: "Choose files to send" });
   return r === null ? [] : Array.isArray(r) ? r : [r];
 }
 
 export async function pickFolder(title: string): Promise<string | null> {
+  if (isPhone) return askFolder(title);
   if (!inApp) return "D:\\Files";
   const r = await open({ directory: true, title });
   return typeof r === "string" ? r : null;
@@ -93,7 +102,7 @@ export async function pickReportPath(): Promise<string | null> {
 export type DropEvent = { type: "over" } | { type: "leave" } | { type: "drop"; paths: string[] };
 
 export function onFileDrop(cb: (e: DropEvent) => void): () => void {
-  if (!inApp) return () => {};
+  if (!inApp || isPhone) return () => {};
   let off: (() => void) | undefined;
   let gone = false;
   void getCurrentWebview()

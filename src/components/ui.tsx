@@ -1,5 +1,6 @@
 import { X } from "lucide-react";
 import { useEffect, useId, useRef, type ButtonHTMLAttributes, type ReactNode } from "react";
+import { useBack } from "../phone";
 import { useApp } from "../state";
 
 type ButtonProps = ButtonHTMLAttributes<HTMLButtonElement> & { kind?: "primary" | "danger" | "quiet"; icon?: ReactNode };
@@ -24,6 +25,10 @@ export function Dialog({ title, onClose, children, actions, wide }: {
 }) {
   const ref = useRef<HTMLDialogElement>(null);
   const id = useId();
+  useBack(2, () => {
+    onClose?.();
+    return true;
+  });
   useEffect(() => {
     const d = ref.current!;
     if (!d.open) d.showModal();

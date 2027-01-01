@@ -714,7 +714,7 @@ async fn removing_a_computer_closes_its_question_and_stops_its_downloads() {
     b.file("shared/big.bin", &noise(20_000_000));
     ab.drag.store(10, Ordering::Relaxed);
     let cfg = DeviceIdentity::build_client_config_with(&a.e.identity, &b.e.identity.fingerprint_sha256).unwrap();
-    let mut s = crate::protocol::client::open_tls("127.0.0.1", ab.port, "b", cfg).await.unwrap();
+    let mut s = crate::protocol::client::open_tls("127.0.0.1", ab.port, "b", cfg, Default::default()).await.unwrap();
     let pull = RequestFrame::PullFile { relative_path: "big.bin".into(), offset: 0, batch: None, transfer_id: None, lanes: false };
     write_json_frame(&mut s, &pull).await.unwrap();
     let r: ResponseFrame = read_json_frame(&mut s, MAX_RESPONSE).await.unwrap();
@@ -750,7 +750,7 @@ async fn files_from_the_previous_release_are_still_received() {
         let cfg = DeviceIdentity::build_client_config_with(&a.e.identity, &b.e.identity.fingerprint_sha256).unwrap();
         let port = ab.port;
         async move {
-            let mut s = crate::protocol::client::open_tls("127.0.0.1", port, "b", cfg).await.unwrap();
+            let mut s = crate::protocol::client::open_tls("127.0.0.1", port, "b", cfg, Default::default()).await.unwrap();
             let raw = format!(
                 r#"{{"op":"push_file_init","relative_path":"{name}","total_bytes":5,"batch":{{"id":"{batch}","label":"Old","file_count":2,"total_bytes":10}},"transfer_id":"{batch}-{}"}}"#,
                 name.len()
@@ -798,8 +798,8 @@ async fn a_paused_folder_from_the_previous_release_waits_and_goes_on() {
         let cfg = DeviceIdentity::build_client_config_with(&a.e.identity, &b.e.identity.fingerprint_sha256).unwrap();
         let port = ab.port;
         async move {
-            let mut s = crate::protocol::client::open_tls("127.0.0.1", port, "b", cfg).await.unwrap();
-            let info = BatchInfo { id: "old".into(), label: "Old".into(), file_count: 2, total_bytes: 10, attempt: 0 };
+            let mut s = crate::protocol::client::open_tls("127.0.0.1", port, "b", cfg, Default::default()).await.unwrap();
+            let info = BatchInfo { id: "old".into(), label: "Old".into(), file_count: 2, total_bytes: 10, attempt: 0, interruptions: 0 };
             let init = RequestFrame::PushFileInit {
                 relative_path: format!("Old/{n}.txt"), total_bytes: 5, batch: Some(info), transfer_id: Some(format!("job-{n}")),
                 modified_ms: None, unix_mode: None, proto: 0, lanes: false,
@@ -829,10 +829,10 @@ async fn the_previous_release_can_stop_one_file_of_a_folder() {
     let (a, b, ab, _y) = pair_up().await;
     let open = || async {
         let cfg = DeviceIdentity::build_client_config_with(&a.e.identity, &b.e.identity.fingerprint_sha256).unwrap();
-        crate::protocol::client::open_tls("127.0.0.1", ab.port, "b", cfg).await.unwrap()
+        crate::protocol::client::open_tls("127.0.0.1", ab.port, "b", cfg, Default::default()).await.unwrap()
     };
     let init = |n: u32| {
-        let info = BatchInfo { id: "old".into(), label: "Old".into(), file_count: 2, total_bytes: 10, attempt: 0 };
+        let info = BatchInfo { id: "old".into(), label: "Old".into(), file_count: 2, total_bytes: 10, attempt: 0, interruptions: 0 };
         RequestFrame::PushFileInit {
             relative_path: format!("Old/{n}.txt"), total_bytes: 5, batch: Some(info), transfer_id: Some(format!("job-{n}")),
             modified_ms: None, unix_mode: None, proto: 0, lanes: false,
@@ -1062,8 +1062,8 @@ async fn an_impostor_only_delays_a_transfer_and_is_remembered() {
 async fn a_full_disk_pauses_both_sides_with_the_reason() {
     let (a, b, ab, _y) = pair_up().await;
     let cfg = DeviceIdentity::build_client_config_with(&a.e.identity, &b.e.identity.fingerprint_sha256).unwrap();
-    let mut s = crate::protocol::client::open_tls("127.0.0.1", ab.port, "b", cfg).await.unwrap();
-    let info = BatchInfo { id: "big".into(), label: "Big".into(), file_count: 1, total_bytes: 1 << 60, attempt: 0 };
+    let mut s = crate::protocol::client::open_tls("127.0.0.1", ab.port, "b", cfg, Default::default()).await.unwrap();
+    let info = BatchInfo { id: "big".into(), label: "Big".into(), file_count: 1, total_bytes: 1 << 60, attempt: 0, interruptions: 0 };
     let init = RequestFrame::PushFileInit {
         relative_path: "Big.iso".into(), total_bytes: 1 << 60, batch: Some(info), transfer_id: Some("f".into()),
         modified_ms: None, unix_mode: None, proto: 1, lanes: true,
@@ -1141,4 +1141,192 @@ async fn bench_small_files_and_one_big_file() {
         let s = t.elapsed().as_secs_f64();
         println!("{what}: {s:.1} s, {:.0} MB/s", a.view(&id).total_bytes as f64 / 1e6 / s);
     }
+}
+
+/// With "resume by itself" off on the receiving side, a lost connection ends in a pause on both
+/// computers, and Resume on either one goes on without asking again.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_receiver_can_ask_for_a_click_after_an_interruption() {
+    for on_receiver in [true, false] {
+        let (a, b, ab, _y) = pair_up().await;
+        lock(&b.e.cfg).auto_resume = false;
+        ab.drag.store(10, Ordering::Relaxed);
+        let data = noise(6_000_000);
+        let f = a.file("big.bin", &data);
+        let id = a.e.send(&b.id(), vec![f], String::new(), None).unwrap();
+        b.wait_card(|v| v.done_bytes > 1_500_000).await;
+        ab.up.store(false, Ordering::Relaxed);
+        a.state(&id, BatchState::WaitingForPeer).await;
+        ab.up.store(true, Ordering::Relaxed);
+        ab.drag.store(0, Ordering::Relaxed);
+        let rid = b.only().id;
+        let there = b.state(&rid, BatchState::Paused).await;
+        let here = a.state(&id, BatchState::Paused).await;
+        assert!(there.can_resume && !there.stopped_by_peer && there.note.unwrap().contains("interrupted"));
+        assert!(here.can_resume && here.note.unwrap().contains("interrupted"));
+        assert!(there.done_bytes > 1_000_000 && !b.down().join("big.bin").exists());
+        if on_receiver { b.e.resume(&rid).await.unwrap() } else { a.e.resume(&id).await.unwrap() }
+        a.state(&id, BatchState::Completed).await;
+        b.state(&rid, BatchState::Completed).await;
+        assert!(read(b.down().join("big.bin")) == data);
+        assert_eq!(lock(&b.asked).len(), 1);
+    }
+}
+
+/// The same for a folder with many files at once, and for a download, which the receiver drives.
+#[tokio::test(flavor = "multi_thread")]
+async fn folders_and_downloads_wait_for_a_click_too() {
+    let (a, b, ab, _y) = pair_up().await;
+    lock(&b.e.cfg).auto_resume = false;
+    ab.drag.store(10, Ordering::Relaxed);
+    for i in 0..300 {
+        a.file(&format!("Set/{i}.bin"), &noise(20_000 + i));
+    }
+    let id = a.e.send(&b.id(), vec![a.dir.join("Set")], String::new(), None).unwrap();
+    a.wait(&id, |v| v.files_done > 20).await;
+    ab.up.store(false, Ordering::Relaxed);
+    a.state(&id, BatchState::WaitingForPeer).await;
+    ab.up.store(true, Ordering::Relaxed);
+    a.state(&id, BatchState::Paused).await;
+    let rid = b.only().id;
+    b.state(&rid, BatchState::Paused).await;
+    b.e.resume(&rid).await.unwrap();
+    assert_eq!(a.state(&id, BatchState::Completed).await.files_done, 300);
+
+    // Nothing was moving yet: going on is not a resume, so nobody has to click.
+    let (a, b, ab, _y) = pair_up().await;
+    lock(&a.e.cfg).auto_resume = false;
+    let data = noise(6_000_000);
+    b.file("shared/big.bin", &data);
+    let list = a.e.browse(&b.id(), "").await.unwrap();
+    ab.drag.store(10, Ordering::Relaxed);
+    ab.up.store(false, Ordering::Relaxed);
+    let id = a.e.download(&b.id(), list).unwrap();
+    a.state(&id, BatchState::WaitingForPeer).await;
+    ab.up.store(true, Ordering::Relaxed);
+    a.wait(&id, |v| v.done_bytes > 1_500_000).await;
+    ab.up.store(false, Ordering::Relaxed);
+    a.state(&id, BatchState::WaitingForPeer).await;
+    ab.up.store(true, Ordering::Relaxed);
+    ab.drag.store(0, Ordering::Relaxed);
+    assert!(a.state(&id, BatchState::Paused).await.note.unwrap().contains("interrupted"));
+    b.wait(&b.only().id, |v| v.state == BatchState::Paused && v.stopped_by_peer).await;
+    a.e.resume(&id).await.unwrap();
+    a.state(&id, BatchState::Completed).await;
+    assert!(read(a.down().join("big.bin")) == data);
+}
+
+/// Carries data until `dead`, then keeps its connections open without a sign of life.
+async fn link_that_dies(to: u16) -> (u16, Arc<AtomicBool>) {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    let dead = Arc::new(AtomicBool::new(false));
+    let d = dead.clone();
+    tokio::spawn(async move {
+        loop {
+            let gone = async { while !d.load(Ordering::Relaxed) { tokio::time::sleep(Duration::from_millis(5)).await } };
+            let x = tokio::select! { r = l.accept() => r.unwrap().0, _ = gone => return };
+            let d = d.clone();
+            tokio::spawn(async move {
+                let y = TcpStream::connect(("127.0.0.1", to)).await.unwrap();
+                let ((mut ar, mut aw), (mut br, mut bw)) = (x.into_split(), y.into_split());
+                let gone = async { while !d.load(Ordering::Relaxed) { tokio::time::sleep(Duration::from_millis(5)).await } };
+                tokio::select! { _ = gone => {}, _ = async { tokio::join!(copy(&mut ar, &mut bw, || 10), copy(&mut br, &mut aw, || 10)) } => {} }
+                tokio::time::sleep(Duration::from_secs(60)).await;
+            });
+        }
+    });
+    (port, dead)
+}
+
+/// A pulled cable often gives no error at all. The transfer has to notice by itself and take the
+/// other way, long before the system gives up on the connection.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_connection_that_goes_silent_is_left_quickly() {
+    let (a, b, wifi, _y) = pair_up().await;
+    let (port, dead) = link_that_dies(b.port).await;
+    lock(&a.e.peers).insert(b.id(), b.info(port, 1, true));
+    let data = noise(12_000_000);
+    let f = a.file("big.bin", &data);
+    let id = a.e.send(&b.id(), vec![f], String::new(), None).unwrap();
+    a.wait(&id, |v| v.done_bytes > 2_000_000).await;
+    dead.store(true, Ordering::Relaxed);
+    let start = Instant::now();
+    a.state(&id, BatchState::WaitingForPeer).await;
+    assert!(lock(&a.e.peers)[&b.id()].reachability != Reachability::Reachable, "makes room for another address");
+    lock(&a.e.peers).insert(b.id(), b.info(wifi.port, 1, true));
+    a.state(&id, BatchState::Completed).await;
+    assert!(start.elapsed() < Duration::from_secs(15), "{:?}", start.elapsed());
+    assert!(read(b.down().join("big.bin")) == data);
+}
+
+/// Without "resume by itself", a download that WireLink was closed on waits for a click, and the
+/// other computer gets to know that, so it can offer Resume as well.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_download_waits_for_a_click_after_a_restart_and_the_sharer_knows() {
+    let (a, b, ab, _y) = pair_up().await;
+    lock(&a.e.cfg).auto_resume = false;
+    b.file("shared/big.bin", &noise(6_000_000));
+    let list = a.e.browse(&b.id(), "").await.unwrap();
+    ab.drag.store(10, Ordering::Relaxed);
+    let id = a.e.download(&b.id(), list).unwrap();
+    a.wait(&id, |v| v.done_bytes > 1_500_000).await;
+    a.e.store.persist(true);
+    ab.up.store(false, Ordering::Relaxed); // closed
+    let store = Store::new(None, Some(a.dir.join("transfers")));
+    let go_on = store.restore();
+    a.e.store.stop(&id, false, false, None);
+    while !b.e.store.is_idle(&b.only().id) { tokio::time::sleep(Duration::from_millis(10)).await }
+    ab.up.store(true, Ordering::Relaxed);
+    let cfg = lock(&a.e.cfg).clone();
+    let again = Engine::new(cfg, a.e.identity.clone(), History::load_from(a.dir.join("h2.json"), true), store, |_, _| true, Box::new(|_| {}));
+    lock(&again.peers).extend(lock(&a.e.peers).clone());
+    again.continue_after_start(go_on).await;
+    let v = b.state(&b.only().id, BatchState::Paused).await;
+    assert!(v.can_resume && v.stopped_by_peer);
+    assert_eq!(again.store.views()[0].state, BatchState::Paused);
+}
+
+/// The mode can change while a connection is still being made. The transfer has to go on waiting
+/// for a cable then, not end without anybody working on it.
+#[tokio::test(flavor = "multi_thread")]
+async fn switching_to_wired_while_connecting_keeps_the_transfer_going() {
+    let (a, b, good, _y) = pair_up().await;
+    let silent = TcpListener::bind("127.0.0.1:0").await.unwrap(); // connects, then says nothing
+    let on = |port, kind| {
+        let mut p = b.info(port, 1, true);
+        p.cable_kind = kind;
+        lock(&a.e.peers).insert(p.device_id.clone(), p);
+    };
+    lock(&a.e.cfg).mode = crate::config::LinkMode::Wireless;
+    on(silent.local_addr().unwrap().port(), CableKind::Wifi);
+    let f = a.file("a.txt", b"hello");
+    let id = a.e.send(&b.id(), vec![f], String::new(), None).unwrap();
+    let _held = silent.accept().await.unwrap();
+    lock(&a.e.cfg).mode = crate::config::LinkMode::Wired;
+    assert!(a.state(&id, BatchState::WaitingForPeer).await.note.unwrap().contains("Wired"));
+    on(good.port, CableKind::DirectEthernet);
+    a.state(&id, BatchState::Completed).await;
+    assert_eq!(read(b.down().join("a.txt")), b"hello");
+}
+
+/// Between two files of a folder a dead connection looks like somebody thinking about a question.
+/// Everything was accepted long ago, so the card must not claim that.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_connection_in_a_folder_is_not_shown_as_a_question() {
+    let (a, b, good, _y) = pair_up().await;
+    let (port, dead) = link_that_dies(b.port).await;
+    lock(&a.e.peers).insert(b.id(), b.info(port, 1, true));
+    for i in 0..2000 {
+        a.file(&format!("Set/{i}.bin"), &noise(20_000 + i));
+    }
+    let id = a.e.send(&b.id(), vec![a.dir.join("Set")], String::new(), None).unwrap();
+    a.wait(&id, |v| v.files_done > 20).await;
+    dead.store(true, Ordering::Relaxed);
+    a.wait(&id, |v| {
+        assert_ne!(v.state, BatchState::AwaitingApproval);
+        v.state == BatchState::WaitingForPeer
+    }).await;
+    lock(&a.e.peers).insert(b.id(), b.info(good.port, 1, true));
+    assert_eq!(a.state(&id, BatchState::Completed).await.files_done, 2000);
 }

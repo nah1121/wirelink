@@ -2,7 +2,7 @@
 
 use crate::config::lock;
 use crate::transfer::engine::Engine;
-use crate::transfer::store::{BatchState, BatchView, TransferDirection};
+use crate::transfer::store::{message, BatchState, BatchView};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -12,6 +12,7 @@ use tauri::window::{ProgressBarState, ProgressBarStatus};
 use tauri::{AppHandle, Manager, UserAttentionType};
 use tauri_plugin_autostart::ManagerExt as AutostartExt;
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+#[cfg(not(windows))]
 use tauri_plugin_notification::NotificationExt;
 
 /// Whether there is a tray icon to come back from. Some Linux desktops have none.
@@ -62,11 +63,28 @@ fn window_in_front(app: &AppHandle) -> bool {
         .unwrap_or(false)
 }
 
+#[cfg(not(windows))]
+fn show_note(app: &AppHandle, title: &str, body: &str) {
+    let _ = app.notification().builder().title(title).body(body).show();
+}
+
+/// The plugin shows notifications as "Windows PowerShell" when WireLink runs from a build folder.
+#[cfg(windows)]
+fn show_note(app: &AppHandle, title: &str, body: &str) {
+    let mut n = notify_rust::Notification::new();
+    n.summary(title).body(body).app_id(&app.config().identifier);
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Err(e) = n.show() {
+            log::warn!("Notification: {e}");
+        }
+    });
+}
+
 /// Show a desktop notification unless the user is already looking at the window.
 pub fn notify(app: &AppHandle, title: &str, body: &str) {
     let on = app.try_state::<Arc<Engine>>().is_some_and(|e| lock(&e.cfg).notifications);
     if on && !window_in_front(app) {
-        let _ = app.notification().builder().title(title).body(body).show();
+        show_note(app, title, body);
     }
 }
 
@@ -111,7 +129,7 @@ pub fn on_close(app: &AppHandle) -> bool {
         drop(c);
         let place = if cfg!(target_os = "macos") { "menu bar" } else { "tray" };
         let body = format!("It stays in the {place} so files can still arrive. Quit it from there, or change this in Settings.");
-        let _ = app.notification().builder().title("WireLink is still running").body(body).show();
+        show_note(app, "WireLink is still running", &body);
     }
     true
 }
@@ -194,19 +212,4 @@ impl Watcher {
             }
         }
     }
-}
-
-fn message(b: &BatchView) -> Option<(&'static str, String)> {
-    let what = if b.file_count > 1 { format!("{} ({} files)", b.label, b.file_count) } else { b.label.clone() };
-    let send = b.direction == TransferDirection::Send;
-    Some(match b.state {
-        BatchState::Completed if send => ("Sent", format!("{what} to {}", b.peer_name)),
-        BatchState::Completed => ("Received", format!("{what} from {}", b.peer_name)),
-        BatchState::Partial => ("Some files were not copied", format!("{what}. Open WireLink to see which ones.")),
-        BatchState::Declined => ("Not accepted", format!("{} did not accept {what}.", b.peer_name)),
-        BatchState::Failed => ("Transfer failed", format!("{what}. {}", b.note.clone().unwrap_or_default())),
-        // Paused by itself, e.g. because a disk is full. A person's pause has no note.
-        BatchState::Paused => ("Transfer paused", format!("{what}. {}", b.note.clone()?)),
-        _ => return None,
-    })
 }

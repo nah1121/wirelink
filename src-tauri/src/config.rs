@@ -115,6 +115,9 @@ pub struct AppConfig {
     pub auto_accept: bool,
     #[serde(default)]
     pub duplicate_policy: DuplicatePolicy,
+    /// Go on receiving by itself after a lost connection, instead of waiting for Resume.
+    #[serde(default = "default_true")]
+    pub auto_resume: bool,
     /// Keep a log of finished transfers.
     #[serde(default = "default_true")]
     pub history_enabled: bool,
@@ -153,6 +156,7 @@ pub struct SettingsPatch {
     pub download_dir: Option<String>,
     pub auto_accept: Option<bool>,
     pub duplicate_policy: Option<DuplicatePolicy>,
+    pub auto_resume: Option<bool>,
     pub history_enabled: Option<bool>,
     pub start_with_windows: Option<bool>,
     pub close_to_tray: Option<bool>,
@@ -185,18 +189,30 @@ impl AppConfig {
         if let Some(d) = std::env::var_os("WIRELINK_DEV_DIR") {
             return d.into();
         }
+        #[cfg(target_os = "android")]
+        return crate::phone::files_dir().join("wirelink");
+        #[cfg(not(target_os = "android"))]
         dirs::config_dir().unwrap_or_else(|| PathBuf::from(".")).join("wirelink")
     }
 
     pub fn default_shared_dir() -> PathBuf {
+        #[cfg(target_os = "android")]
+        return Path::new(crate::phone::STORAGE).join("WireLinkShared");
+        #[cfg(not(target_os = "android"))]
         dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")).join("WireLinkShared")
     }
 
     pub fn default_download_dir() -> PathBuf {
+        #[cfg(target_os = "android")]
+        return Path::new(crate::phone::STORAGE).join("Download/WireLink");
+        #[cfg(not(target_os = "android"))]
         dirs::download_dir().unwrap_or_else(Self::default_shared_dir).join("WireLink")
     }
 
     fn fresh() -> Self {
+        #[cfg(target_os = "android")]
+        let hostname = crate::phone::device_name();
+        #[cfg(not(target_os = "android"))]
         let hostname = sysinfo::System::host_name().unwrap_or_else(|| "My computer".to_string());
         Self {
             config_version: CONFIG_VERSION,
@@ -212,12 +228,13 @@ impl AppConfig {
             known_devices: HashMap::new(),
             auto_accept: false,
             duplicate_policy: DuplicatePolicy::Rename,
+            auto_resume: true,
             history_enabled: true,
             start_with_windows: false,
             close_to_tray: true,
             notifications: true,
             onboarded: false,
-            mode: LinkMode::Wired,
+            mode: if cfg!(target_os = "android") { LinkMode::Wireless } else { LinkMode::Wired },
             discoverable: true,
             tray_note_shown: false,
             path: None,
@@ -277,7 +294,8 @@ impl AppConfig {
             cfg.known_devices.entry(id).or_default();
         }
         for (what, folder) in [("download", &cfg.download_dir), ("shared", &cfg.shared_dir)] {
-            if fs::create_dir_all(folder).is_err() {
+            // Android asks for access to the storage on the first screen, after this.
+            if fs::create_dir_all(folder).is_err() && !cfg!(target_os = "android") {
                 notes.push(format!(
                     "Your {what} folder is not available right now: {folder}. Reconnect the drive or choose another folder in Settings."
                 ));
@@ -326,7 +344,7 @@ impl AppConfig {
             next.download_dir = checked_folder(&d)?;
         }
         macro_rules! set { ($($f:ident),*) => { $( if let Some(v) = p.$f { next.$f = v; } )* } }
-        set!(auto_accept, duplicate_policy, history_enabled, start_with_windows, close_to_tray, notifications, onboarded, mode, discoverable);
+        set!(auto_accept, duplicate_policy, auto_resume, history_enabled, start_with_windows, close_to_tray, notifications, onboarded, mode, discoverable);
         if next.auto_accept != self.auto_accept || next.shared_dir != self.shared_dir {
             next.save_everywhere()?;
         } else {
@@ -338,6 +356,11 @@ impl AppConfig {
 
     /// Strangers on the network do not get to know this computer. Does not matter on a cable.
     pub fn hidden(&self) -> bool {
+        // A phone goes along to every café, so strangers see it only while WireLink is on its screen.
+        #[cfg(target_os = "android")]
+        if self.mode == LinkMode::Wireless && !crate::phone::is_visible() {
+            return true;
+        }
         self.mode == LinkMode::Wireless && !self.discoverable
     }
 
@@ -345,7 +368,9 @@ impl AppConfig {
     pub fn shared_warning(&self) -> Option<String> {
         let p = Path::new(&self.shared_dir);
         let is = |q: Option<PathBuf>| q.map(|q| q == p).unwrap_or(false);
-        if p.parent().is_none() {
+        if cfg!(target_os = "android") && p.parent().is_none_or(|d| d == Path::new("/storage") || d == Path::new("/storage/emulated")) {
+            Some("Paired computers can open and download everything on this device or card, including all photos. Choose a folder to share less.".into())
+        } else if p.parent().is_none() {
             Some("This shares a whole drive. Paired computers can download everything on it.".into())
         } else if is(dirs::home_dir()) || dirs::home_dir().map(|h| h.starts_with(p)).unwrap_or(false) {
             Some("This shares your whole user folder, including private app data. A dedicated folder is safer.".into())

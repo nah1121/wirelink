@@ -32,17 +32,24 @@ Chosen from a comparison with LocalSend's feature set (checked 2026-12-20).
 - Auto-updater
 - Real app icon (replace the placeholder)
 
+**Android (version 0.4)**
+- Send and receive over Wi-Fi or a USB cable with tethering
+- Browse in both directions
+- Share button, receiving in the background
+
 ## Planned, not now
 - Command-line version (`wirelink send ... --to <PC>`)
 - Code signing (Windows SmartScreen, macOS notarization)
+- Update notice in the Android app
 
 ## Not selected
 - Translations, link/browser mode, QR codes
-  (link and QR modes need a network, which this app deliberately does not use)
 
 ## Status
-Built and committed locally: everything under "Selected".
-- Updater: code and signing key are in place; it only works once releases are downloadable
-  without a login (a private repo is not) and the signing secrets are added to the repo.
-- Not verified on real hardware: notifications (toasts), the tray icon, start with Windows,
-  drag and drop from Explorer, and the accept prompt between two real PCs.
+Everything under "Selected" is built and released.
+
+Not tried on real devices yet:
+- Linux between two real computers
+- USB4 and Thunderbolt, apart from Windows with a Mac, which did not connect
+- An Android device on a USB cable with a Mac or a Linux computer
+- Android devices from other makers than Samsung

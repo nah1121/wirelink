@@ -26,7 +26,11 @@ impl KeepAwake {
         unsafe { SetThreadExecutionState(if on { ES_CONTINUOUS | ES_SYSTEM_REQUIRED } else { ES_CONTINUOUS }) };
     }
 
-    #[cfg(not(windows))]
+    /// The service that keeps WireLink running also keeps the phone awake.
+    #[cfg(target_os = "android")]
+    fn apply(&mut self, _on: bool) {}
+
+    #[cfg(not(any(windows, target_os = "android")))]
     fn apply(&mut self, on: bool) {
         if let Some(mut c) = self.helper.take() {
             let _ = c.kill();

@@ -1,5 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { api, on } from "./api";
+import { isPhone } from "./phone";
 import type { Batch, Device, Diagnostics, IncomingRequest, PairingView, Peer, ReceivedText, Settings, UpdateInfo } from "./types";
 
 export type Page = "transfer" | "files" | "computers" | "history" | "settings";
@@ -131,6 +132,7 @@ export function AppProvider({ children, splash }: { children: ReactNode; splash:
           ...q,
         ]);
         setTexts([...s.texts].reverse());
+        setPairing((now) => now ?? s.pairing);
         // The window may still be hidden in the tray, so these stay until someone closes them.
         s.notes.forEach((n) => toast(n, true, true));
         setReady(true);
@@ -142,6 +144,7 @@ export function AppProvider({ children, splash }: { children: ReactNode; splash:
   }, [toast]);
 
   useEffect(() => {
+    if (isPhone) return;
     // Look for a new version soon after start and every 6 hours. Being offline is normal here, so
     // failures stay quiet; the button in Settings reports them.
     const check = () => void api.checkForUpdate().then((u) => u && setUpdate(u), () => {});

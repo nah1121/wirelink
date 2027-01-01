@@ -7,9 +7,10 @@ use crate::protocol::Wire;
 use crate::security::tls::DeviceIdentity;
 use crate::transfer::files::{still_the_same, FileMeta};
 use crate::transfer::lanes::{self, Job, Span, LANES_FROM};
-use crate::transfer::pipeline::{guarded, hash_prefix_async, recv_file, send_file};
+use crate::transfer::pipeline::{guarded, hash_prefix_async, recv_file, recv_small, send_file};
 use rustls::pki_types::ServerName;
 use std::path::Path;
+use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio_rustls::client::TlsStream;
@@ -18,6 +19,7 @@ use tokio_rustls::TlsConnector;
 const CONNECT_LIMIT: Duration = Duration::from_secs(8);
 /// Extra connections are a bonus, so nobody waits long for them.
 const LANE_LIMIT: Duration = Duration::from_secs(3);
+const ASKING_AFTER: Duration = Duration::from_millis(700);
 const REPLY_LIMIT: Duration = Duration::from_secs(30);
 /// Long enough for the other side's question plus other questions in front of it.
 const ANSWER_LIMIT: Duration = Duration::from_secs(10 * 60);
@@ -37,16 +39,18 @@ pub struct Target {
     pub shared: bool,
     /// A test connection got through.
     pub proven: bool,
+    /// Counts the bytes of all connections made with this.
+    pub traffic: Arc<AtomicU64>,
 }
 
-pub async fn open_tls(ip: &str, port: u16, name: &str, cfg: Arc<rustls::ClientConfig>) -> Result<TlsStream<Wire>> {
+pub async fn open_tls(ip: &str, port: u16, name: &str, cfg: Arc<rustls::ClientConfig>, traffic: Arc<AtomicU64>) -> Result<TlsStream<Wire>> {
     let addr = peer_socket_addr(ip, port).map_err(|_| WireLinkError::PeerNotFound(name.into()))?;
     let tcp = tokio::time::timeout(CONNECT_LIMIT, crate::network::interface::connect(addr))
         .await
         .map_err(|_| WireLinkError::Link(format!("{name} did not answer.")))?
         .map_err(WireLinkError::net)?;
     let host = ServerName::try_from("wirelink.local").map_err(|e| WireLinkError::Tls(e.to_string()))?;
-    tokio::time::timeout(CONNECT_LIMIT, TlsConnector::from(cfg).connect(host, crate::protocol::wire(tcp)))
+    tokio::time::timeout(CONNECT_LIMIT, TlsConnector::from(cfg).connect(host, crate::protocol::wire(tcp, traffic)))
         .await
         .map_err(|_| WireLinkError::Link(format!("{name} did not answer.")))?
         .map_err(WireLinkError::net)
@@ -58,11 +62,12 @@ struct Route {
     port: u16,
     name: String,
     cfg: Arc<rustls::ClientConfig>,
+    traffic: Arc<AtomicU64>,
 }
 
 impl Route {
     async fn open(&self) -> Result<TlsStream<Wire>> {
-        open_tls(&self.ip, self.port, &self.name, self.cfg.clone()).await
+        open_tls(&self.ip, self.port, &self.name, self.cfg.clone(), self.traffic.clone()).await
     }
 
     async fn lane(self, token: String, number: u8) -> Result<(u8, TlsStream<Wire>)> {
@@ -134,7 +139,7 @@ fn unexpected(r: ResponseFrame) -> WireLinkError {
 impl Conn {
     pub async fn open(me: &DeviceIdentity, t: &Target) -> Result<Self> {
         let cfg = DeviceIdentity::build_client_config_with(me, &t.fingerprint)?;
-        let route = Route { ip: t.ip.clone(), port: t.port, name: t.name.clone(), cfg };
+        let route = Route { ip: t.ip.clone(), port: t.port, name: t.name.clone(), cfg, traffic: t.traffic.clone() };
         Ok(Self { tls: route.open().await?, route, proto: t.proto, used: 0 })
     }
 
@@ -204,18 +209,28 @@ impl Conn {
         self.ask_ok(&RequestFrame::BatchDone { batch_id: batch_id.into(), missing: Some(missing) }, REPLY_LIMIT).await
     }
 
-    /// `asking` is called when the answer takes a moment, i.e. the other user is being asked.
-    async fn answer(&mut self, stop: &impl Fn() -> bool, asking: impl Fn()) -> Result<ResponseFrame> {
+    /// `asking` is called when the answer takes a moment, i.e. the other user is being asked. It gets
+    /// the time waited and is called again until it returns true.
+    async fn answer(&mut self, stop: &impl Fn() -> bool, asking: impl Fn(Duration) -> bool) -> Result<ResponseFrame> {
         let read = read_json_frame(&mut self.tls, MAX_RESPONSE);
         tokio::pin!(read);
-        tokio::select! {
-            r = &mut read => return r,
-            _ = tokio::time::sleep(Duration::from_millis(700)) => asking(),
+        let start = std::time::Instant::now();
+        loop {
+            tokio::select! {
+                r = &mut read => return r,
+                _ = tokio::time::sleep(ASKING_AFTER) => {}
+            }
+            if stop() {
+                return Err(WireLinkError::Cancelled);
+            }
+            if asking(start.elapsed()) {
+                break;
+            }
         }
         guarded(read, stop, ANSWER_LIMIT).await
     }
 
-    pub async fn push_dir(&mut self, rel: &str, file_id: &str, batch: BatchInfo, stop: &impl Fn() -> bool, asking: impl Fn()) -> Result<Pushed> {
+    pub async fn push_dir(&mut self, rel: &str, file_id: &str, batch: BatchInfo, stop: &impl Fn() -> bool, asking: impl Fn(Duration) -> bool) -> Result<Pushed> {
         self.used += 1;
         let req = RequestFrame::PushDir { relative_path: rel.into(), batch, transfer_id: file_id.into() };
         write_json_frame(&mut self.tls, &req).await?;
@@ -226,7 +241,7 @@ impl Conn {
         }
     }
 
-    pub async fn push(&mut self, r: PushRequest<'_>, mut progress: impl FnMut(u64, bool), stop: &impl Fn() -> bool, asking: impl Fn()) -> Result<Pushed> {
+    pub async fn push(&mut self, r: PushRequest<'_>, mut progress: impl FnMut(u64, bool), stop: &impl Fn() -> bool, asking: impl Fn(Duration) -> bool) -> Result<Pushed> {
         self.used += 1;
         let req = RequestFrame::PushFileInit {
             relative_path: r.rel.into(),
@@ -303,6 +318,24 @@ impl Conn {
         }
     }
 
+    /// Receive the whole small file announced by `pull_start` and check its digest.
+    pub async fn pull_small(&mut self, s: &PullStart, stop: &impl Fn() -> bool) -> Result<Vec<u8>> {
+        let (data, actual) = recv_small(&mut self.tls, s.total, stop).await?;
+        self.digest(&actual, stop).await?;
+        Ok(data)
+    }
+
+    /// The other side says what it sent. It has to be what arrived.
+    async fn digest(&mut self, actual: &str, stop: &impl Fn() -> bool) -> Result<()> {
+        match self.reply(REPLY_LIMIT, stop).await? {
+            ResponseFrame::Ok { blake3_hex: Some(h), .. } if h.eq_ignore_ascii_case(actual) => Ok(()),
+            ResponseFrame::Ok { .. } => Err(WireLinkError::ChecksumMismatch),
+            // Sent instead of the digest when the file was saved again during the copy.
+            ResponseFrame::Error { .. } => Err(WireLinkError::Changed),
+            other => Err(unexpected(other)),
+        }
+    }
+
     /// Receive the file announced by `pull_start` into `part` and check its digest.
     pub async fn pull_data(&mut self, part: &Path, s: &PullStart, mut progress: impl FnMut(u64, bool), stop: &impl Fn() -> bool) -> Result<()> {
         progress(s.start, false);
@@ -311,18 +344,10 @@ impl Conn {
         let _lanes = run_lanes(extra, jobs);
         let hasher = hash_prefix_async(part.to_path_buf(), s.start, stop).await?;
         let actual = recv_file(&mut self.tls, inn, part, s.start, s.total, hasher, |n| progress(n, true), stop).await?;
-        match self.reply(REPLY_LIMIT, stop).await? {
-            ResponseFrame::Ok { blake3_hex: Some(h), .. } if h.eq_ignore_ascii_case(&actual) => Ok(()),
-            ResponseFrame::Ok { .. } => {
-                let _ = std::fs::remove_file(part);
-                Err(WireLinkError::ChecksumMismatch)
-            }
-            // Sent instead of the digest when the file was saved again during the copy.
-            ResponseFrame::Error { .. } => {
-                let _ = std::fs::remove_file(part);
-                Err(WireLinkError::Changed)
-            }
-            other => Err(unexpected(other)),
+        let r = self.digest(&actual, stop).await;
+        if matches!(r, Err(WireLinkError::ChecksumMismatch | WireLinkError::Changed)) {
+            let _ = std::fs::remove_file(part);
         }
+        r
     }
 }

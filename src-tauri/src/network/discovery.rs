@@ -143,6 +143,10 @@ fn bind_sender(local_ip: Ipv4Addr) -> std::io::Result<UdpSocket> {
     socket.set_broadcast(true)?;
     socket.set_nonblocking(true)?;
     socket.bind(&SocketAddrV4::new(local_ip, 0).into())?;
+    #[cfg(target_os = "android")]
+    if let Some(i) = if_addrs::get_if_addrs().ok().and_then(|l| l.into_iter().find(|i| i.ip() == IpAddr::V4(local_ip))) {
+        let _ = socket.bind_device(Some(i.name.as_bytes()));
+    }
     let _ = socket.set_multicast_if_v4(&local_ip);
     let _ = socket.set_multicast_loop_v4(false);
     let _ = socket.set_multicast_ttl_v4(1);
@@ -654,7 +658,8 @@ pub async fn run_discovery_loop<F>(
                     let (Ok(ip), Ok(mask)) = (i.ip.parse::<Ipv4Addr>(), i.netmask.parse::<Ipv4Addr>()) else { continue };
                     let typed: Vec<_> = wanted.iter().filter(|w| same_subnet_v4(ip, **w, mask)).map(|w| IpAddr::V4(*w)).collect();
                     send_direct(&mine, true, i, &typed).await;
-                    if !i.kind.is_shared() {
+                    // Phones often drop announcements too.
+                    if !i.kind.is_shared() && i.kind != CableKind::PhoneUsb {
                         continue;
                     }
                     let here: Vec<_> = known.iter().filter(|(n, _)| *n == i.name).map(|(_, ip)| *ip).collect();
